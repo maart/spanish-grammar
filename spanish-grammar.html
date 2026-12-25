@@ -4461,7 +4461,7 @@ select {
       </aside>
       <section id="content" class="content"></section>
       <footer class="app-footer">
-        <span>Версия MVP 2.07 · обновлено: 25.12.2026 19:55 CET</span>
+        <span>Версия MVP 2.08 · обновлено: 26.12.2026 00:27 CET</span>
         <a href="mailto:m.g.manoli@gmail.com">Написать автору</a>
         <span class="footer-backup">
           <button class="small-button" id="exportProgressButton" type="button" title="Скачать JSON-файл с избранным, статистикой, прогрессом учебника и плана">Сохранить прогресс</button>
@@ -10488,6 +10488,16 @@ const appStorage = (() => {
         }
         for (const key of previousMemory.keys()) if (key.startsWith("msg:") && !previous.has(key)) previousMemory.set(key, null);
         previous.forEach((value, key) => previousMemory.set(key, value));
+        // Пока шла транзакция IndexedDB, другая вкладка могла дописать черновик.
+        // Не пишем по чужим ID даже при устаревшем кэше: копия получает новый ключ.
+        const retained = new Set([...previous].filter(([key]) => key.startsWith(TEXTBOOK_DRAFT_PREFIX)).map(([, value]) => value));
+        for (const [key, value] of entries) {
+          if (!key.startsWith(TEXTBOOK_DRAFT_PREFIX)) continue;
+          next.delete(key);
+          if (!retained.has(value)) next.set(TEXTBOOK_DRAFT_PREFIX + textbookSyncToken(), value);
+          retained.add(value);
+        }
+        for (const [key, value] of previous) if (key.startsWith(TEXTBOOK_DRAFT_PREFIX)) next.set(key, value);
         for (const [key, value] of next) {
           if (previous.get(key) === value) continue;
           touched.push(key);
@@ -17781,7 +17791,7 @@ function textbookLessonState(lessonId) {
   return state.textbookProgress.lessons[id];
 }
 
-// Web Locks координируют и file://, и localhost. Без них общий снимок не перезаписываем:
+// Web Locks + IndexedDB координируют file:// и localhost. Без них снимок не перезаписываем:
 // отдельные ключи черновиков не сталкиваются; их можно скачать даже при отказе записи.
 const TEXTBOOK_WRITE_LOCK = "msg:textbook-progress";
 const TEXTBOOK_DRAFT_PREFIX = "msg:textbookDraft:";
@@ -17812,10 +17822,56 @@ function textbookSetField(progress, lessonId, key, values) {
   });
 }
 
+function textbookSnapshotTransaction(database, progress) {
+  return new Promise((resolve, reject) => {
+    const transaction = database.transaction("snapshots", progress === undefined ? "readonly" : "readwrite");
+    const store = transaction.objectStore("snapshots");
+    // У file:// IndexedDB общий для файлов, а localStorage — отдельный для каждого пути.
+    const key = window.location.protocol === "file:" ? window.location.pathname : "origin";
+    const request = progress === undefined ? store.get(key) : store.put(progress, key);
+    transaction.oncomplete = () => resolve(request.result);
+    transaction.onabort = () => reject(transaction.error || new Error("Не удалось сохранить авторитетный снимок. Черновик сохранён отдельно; скачайте прогресс."));
+  });
+}
+
+function openTextbookSnapshotDatabase() {
+  return new Promise((resolve, reject) => {
+    if (!window.indexedDB) { reject(new Error("IndexedDB недоступна. Черновик сохранён отдельно; скачайте прогресс.")); return; }
+    const request = window.indexedDB.open("msg:textbook-progress", 1);
+    request.onupgradeneeded = () => request.result.createObjectStore("snapshots");
+    request.onsuccess = () => resolve(request.result);
+    request.onerror = () => reject(new Error("Не удалось открыть IndexedDB. Черновик сохранён отдельно; скачайте прогресс."));
+  });
+}
+
 function withTextbookWriteLock(write) {
   const locks = window.navigator?.locks;
   if (!locks?.request) return Promise.reject(new Error("Координация вкладок недоступна. Черновик сохранён отдельно; скачайте прогресс."));
-  return locks.request(TEXTBOOK_WRITE_LOCK, write);
+  return locks.request(TEXTBOOK_WRITE_LOCK, async () => {
+    const database = await openTextbookSnapshotDatabase();
+    try {
+      // Web Locks не обновляют кэш localStorage между процессами Chrome.
+      // IndexedDB — авторитетный снимок; localStorage остаётся совместимой JSON-проекцией.
+      const stored = await textbookSnapshotTransaction(database);
+      const latest = stored === undefined ? readTextbookProgress() : normalizeTextbookProgress(stored);
+      const previous = normalizeTextbookProgress(latest);
+      const save = async (progress, entries = null) => {
+        if (!appStorage.persistent) throw new Error("Хранилище недоступно. Черновик остаётся в этой вкладке; скачайте прогресс.");
+        await textbookSnapshotTransaction(database, progress);
+        try {
+          if (entries) appStorage.replace(entries);
+          else appStorage.set("msg:textbookProgress", JSON.stringify(progress));
+          if (!appStorage.persistent) throw new Error("Не удалось записать прогресс. Черновик доступен для скачивания.");
+        } catch (error) {
+          await textbookSnapshotTransaction(database, previous);
+          throw error;
+        }
+      };
+      return await write(latest, save);
+    } finally {
+      database.close();
+    }
+  });
 }
 
 function textbookDrafts() {
@@ -17837,11 +17893,11 @@ function renderTextbookSyncNotice(message = "") {
 }
 
 async function commitTextbookChange(id, change, force = false) {
-  await withTextbookWriteLock(() => {
+  await withTextbookWriteLock(async (latest, save) => {
     if (!appStorage.persistent) throw new Error("Хранилище недоступно. Черновик остаётся в этой вкладке; скачайте прогресс.");
     const currentDraft = normalizeTextbookDraft(readStoredJSON(id, null));
     if (!currentDraft || currentDraft.revision !== change.revision) return;
-    const latest = readTextbookProgress();
+    change = currentDraft;
     const barrierChanged = !sameJSONValue(textbookBarrier(latest, change.lessonId, change.key), change.barrier);
     // Даже явный выбор черновика не отменяет импорт/сброс: сначала принять новое состояние.
     if (barrierChanged || (!force && change.key && !sameJSONValue(textbookField(latest, change.lessonId, change.key), change.before))) return;
@@ -17857,9 +17913,15 @@ async function commitTextbookChange(id, change, force = false) {
       latest.sync ||= { epoch: "", resets: {} };
       latest.sync.resets[change.lessonId] = change.resetToken;
     }
-    appStorage.set("msg:textbookProgress", JSON.stringify(latest));
-    if (!appStorage.persistent) throw new Error("Не удалось записать прогресс. Черновик доступен для скачивания.");
-    appStorage.remove(id);
+    await save(latest);
+    const pending = normalizeTextbookDraft(readStoredJSON(id, null));
+    if (pending?.revision === change.revision) appStorage.remove(id);
+    else if (pending && change.key && sameJSONValue(pending.before, change.before) && sameJSONValue(pending.barrier, change.barrier)) {
+      // Пока IndexedDB завершала транзакцию, мог прийти следующий символ этого поля.
+      pending.before = change.after;
+      pending.barrier = textbookBarrier(latest, change.lessonId, change.key);
+      appStorage.set(id, JSON.stringify(pending));
+    }
   });
 }
 
@@ -20520,8 +20582,18 @@ function progressBackup() {
 async function exportProgress() {
   await textbookWriteQueue;
   // Чтение снимка тоже координируется: в другой вкладке может завершаться запись.
-  const backup = window.navigator?.locks?.request && appStorage.persistent
-    ? await withTextbookWriteLock(progressBackup) : progressBackup();
+  let backup;
+  try {
+    backup = window.navigator?.locks?.request && appStorage.persistent
+      ? await withTextbookWriteLock((latest) => {
+        const fresh = progressBackup();
+        fresh.data["msg:textbookProgress"] = JSON.stringify(latest);
+        return fresh;
+      }) : progressBackup();
+  } catch (error) {
+    backup = progressBackup();
+    window.alert(`Не удалось прочитать авторитетный снимок: ${error.message} Копия содержит доступный снимок и черновики.`);
+  }
   const blob = new Blob([JSON.stringify(backup, null, 2)], { type: "application/json" });
   const link = document.createElement("a");
   link.href = URL.createObjectURL(blob);
@@ -20581,25 +20653,13 @@ async function importProgress(file) {
   if (!window.confirm(`Загрузить копию от ${date}? Текущие избранное, статистика, прогресс и настройки будут заменены.`)) return;
   try {
     await textbookWriteQueue;
-    await withTextbookWriteLock(() => {
+    await withTextbookWriteLock(async (_latest, save) => {
       const entries = new Map(parsed.entries);
       // Импорт — барьер даже для старого JSON без метаданных координации.
       const imported = normalizeTextbookProgress(JSON.parse(entries.get("msg:textbookProgress") || "null"));
       imported.sync = { epoch: textbookSyncToken(), resets: {} };
       entries.set("msg:textbookProgress", JSON.stringify(imported));
-      // Открытые вкладки продолжают писать по прежнему ID. Если копия старее,
-      // оставляем локальному черновику его ID, а версию из файла сохраняем отдельно.
-      const localDrafts = new Map(appStorage.keys(TEXTBOOK_DRAFT_PREFIX).map((id) => [id, appStorage.get(id)]));
-      const retained = new Set(localDrafts.values());
-      for (const [id, value] of localDrafts) {
-        const fromFile = entries.get(id);
-        if (fromFile !== undefined && !retained.has(fromFile)) {
-          entries.set(TEXTBOOK_DRAFT_PREFIX + textbookSyncToken(), fromFile);
-          retained.add(fromFile);
-        }
-        entries.set(id, value);
-      }
-      appStorage.replace([...entries]);
+      await save(imported, [...entries]);
     });
   } catch (error) {
     window.alert(`Не удалось загрузить прогресс: ${error.message}`);

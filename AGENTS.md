@@ -6,7 +6,7 @@
 
 - `spanish-grammar.html` — единственный основной артефакт: внутри него находятся разметка, CSS, данные и JavaScript.
 - `validate-conjugations.js` — dev-скрипт проверки; `README.md` — инструкции запуска; лицензия MIT.
-- Не найдено `package.json`, lockfile, Makefile, CI-конфигурации или runtime-зависимостей. Сборщика и отдельного линтера нет.
+- `.github/workflows/validate.yml` запускает валидатор и браузерные тесты на push и pull request. Локально: `TZ=Europe/Madrid node validate-conjugations.js`, `node tests/progress-tabs.mjs`, `node tests/smoke.mjs`. Для тестов нужны Node.js 24 и Chrome, сборщика и runtime-зависимостей нет.
 - Спряжения и лексика соответствуют Испании: используются `tú`/`usted` и `vosotros`, voseo не используется; правила сверяются с RAE.
 
 ## Команды

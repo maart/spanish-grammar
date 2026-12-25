@@ -1,0 +1,194 @@
+#!/usr/bin/env node
+// UI journeys in real Chrome, using only a disposable file:// profile.
+import assert from 'node:assert/strict';
+import { mkdir, readFile, readdir, rm } from 'node:fs/promises';
+import { resolve, join } from 'node:path';
+import { pathToFileURL } from 'node:url';
+import { launchChrome, stopChrome, open, evaluate, cdp, wait, reload, clearStorage, profile } from './chrome.mjs';
+
+async function click(tab, selector) {
+  await wait(tab, `(() => { const el = document.querySelector(${JSON.stringify(selector)}); return el && !el.disabled && el.getClientRects().length; })()`);
+  await evaluate(tab, `document.querySelector(${JSON.stringify(selector)}).click()`);
+  await evaluate(tab, 'textbookWriteQueue');
+}
+async function input(tab, selector, value) {
+  await wait(tab, `Boolean(document.querySelector(${JSON.stringify(selector)}))`);
+  await evaluate(tab, `(() => { const el = document.querySelector(${JSON.stringify(selector)}); el.focus(); el.value = ${JSON.stringify(value)}; el.dispatchEvent(new Event('input', { bubbles: true })); })()`);
+}
+async function view(tab, name) { await click(tab, `.tab[data-view="${name}"]`); }
+async function lesson(tab) {
+  await view(tab, 'textbook');
+  if (!await evaluate(tab, `Boolean(document.querySelector('[data-textbook-toggle="1.2"]'))`)) {
+    await click(tab, '[data-textbook-groups="open"]');
+    await click(tab, '.textbook-catalog [data-textbook-open="1"]');
+  }
+  if (await evaluate(tab, `document.querySelector('[data-textbook-toggle="1.2"]').getAttribute('aria-expanded') === 'false'`)) await click(tab, '[data-textbook-toggle="1.2"]');
+}
+async function answerState(tab) {
+  return evaluate(tab, `(() => { const el = document.querySelector('[data-textbook-question="1.2:0"]'); return {answer:el.querySelector('input').value, correct:el.classList.contains('is-correct'), wrong:el.classList.contains('is-wrong'), feedback:el.querySelector('.textbook-feedback')?.textContent || ''}; })()`);
+}
+async function levelSnapshot(tab) {
+  return evaluate(tab, `Array.from(document.querySelectorAll('[data-check-question]'), el => ({prompt:el.querySelector('.textbook-prompt').textContent, value:el.querySelector('input')?.value ?? el.querySelector('[aria-pressed="true"]')?.dataset.checkValue ?? ''}))`);
+}
+async function download(tab) {
+  const dir = join(profile, 'downloads');
+  await mkdir(dir);
+  await cdp('Browser.setDownloadBehavior', { behavior: 'allow', downloadPath: dir });
+  await click(tab, '#exportProgressButton');
+  for (let i = 0; i < 150; i++) {
+    const files = (await readdir(dir)).filter(name => name.endsWith('.json'));
+    if (files.length) {
+      assert.equal(files.length, 1);
+      const path = join(dir, files[0]);
+      const backup = JSON.parse(await readFile(path, 'utf8'));
+      assert.equal(backup.format, 'spanish-grammar-backup');
+      assert.equal(backup.version, 1);
+      return { path, backup };
+    }
+    await new Promise(resolve => setTimeout(resolve, 30));
+  }
+  throw Error('Export did not download a JSON file');
+}
+async function importFile(tab, path) {
+  // Accept the destructive confirmation only in this throwaway profile.
+  await evaluate(tab, `window.confirm = () => true; window.__tabsReloadMarker = true`);
+  await cdp('Page.setInterceptFileChooserDialog', { enabled: true }, tab.sessionId);
+  await click(tab, '#importProgressButton');
+  const { root } = await cdp('DOM.getDocument', {}, tab.sessionId);
+  const { nodeId } = await cdp('DOM.querySelector', { nodeId: root.nodeId, selector: '#importProgressInput' }, tab.sessionId);
+  await cdp('DOM.setFileInputFiles', { nodeId, files: [path] }, tab.sessionId);
+  await wait(tab, `window.__tabsReloadMarker !== true && document.readyState === 'complete' && typeof openTextbookLesson === 'function'`);
+}
+
+try {
+  launchChrome();
+  console.log('Chrome:', (await cdp('Browser.getVersion')).product);
+  const tab = await open(pathToFileURL(resolve('spanish-grammar.html')).href);
+  await cdp('Emulation.setDeviceMetricsOverride', { width: 1280, height: 900, deviceScaleFactor: 1, mobile: false }, tab.sessionId);
+
+  await input(tab, '#searchInput', 'tengo');
+  await wait(tab, `Boolean(document.querySelector('#verbSearchResults [data-verb-pick="tener"]'))`);
+  assert.match(await evaluate(tab, `document.querySelector('#verbSearchResults').textContent`), /tengo/i);
+  await click(tab, '#verbSearchResults [data-verb-favorite="tener"]');
+  await view(tab, 'cards');
+  await wait(tab, `Boolean(document.querySelector('[data-quiz-verb="tener"]'))`);
+  await reload(tab);
+  await view(tab, 'cards');
+  await wait(tab, `Boolean(document.querySelector('[data-quiz-verb="tener"]'))`);
+  console.log('PASS form search → favorite → reload');
+
+  await lesson(tab);
+  await input(tab, '[data-textbook-answer="1.2:0"]', 'incorrecto');
+  await click(tab, '[data-textbook-check="1.2"]');
+  await wait(tab, `document.querySelector('[data-textbook-question="1.2:0"]').classList.contains('is-wrong')`);
+  assert.match((await answerState(tab)).feedback, /señora/);
+  await input(tab, '[data-textbook-answer="1.2:0"]', 'señora');
+  assert.equal((await answerState(tab)).wrong, false, 'editing clears stale feedback');
+  await click(tab, '[data-textbook-check="1.2"]');
+  await wait(tab, `document.querySelector('[data-textbook-question="1.2:0"]').classList.contains('is-correct')`);
+  await reload(tab); await lesson(tab);
+  assert.equal((await answerState(tab)).answer, 'señora');
+  assert.equal(await evaluate(tab, `JSON.parse(localStorage.getItem('msg:textbookProgress')).lessons[1].checked['1.2:0'].correct`), true);
+  assert.equal(await evaluate(tab, `JSON.parse(localStorage.getItem('msg:textbookProgress')).lessons[1].attempts['1.2:0']`), 2);
+  console.log('PASS lesson: wrong answer → feedback → correction → reload');
+
+  await view(tab, 'cards');
+  await click(tab, '[data-quiz-verb="tener"]');
+  await click(tab, '#skipAnswer');
+  await click(tab, '#nextQuestion');
+  const quizQuestion = await evaluate(tab, `document.querySelector('#quizQuestion').textContent`);
+  const quizProgress = await evaluate(tab, `document.querySelector('[role="progressbar"]').getAttribute('aria-valuenow')`);
+  assert.equal(quizProgress, '2');
+  await input(tab, '#quizAnswerInput', 'borrador');
+  await click(tab, '[data-pause]');
+  await wait(tab, `Boolean(document.querySelector('[data-resume-quiz]'))`);
+  const quizSaved = await evaluate(tab, `JSON.parse(localStorage.getItem('msg:quizSession'))`);
+  await reload(tab); await view(tab, 'cards');
+  await click(tab, '[data-resume-quiz]');
+  assert.equal(await evaluate(tab, `document.querySelector('#quizQuestion').textContent`), quizQuestion);
+  assert.equal(await evaluate(tab, `document.querySelector('[role="progressbar"]').getAttribute('aria-valuenow')`), quizProgress);
+  assert.equal(await evaluate(tab, `document.querySelector('#quizAnswerInput').value`), 'borrador');
+  await click(tab, '[data-pause]');
+  const quizResaved = await evaluate(tab, `JSON.parse(localStorage.getItem('msg:quizSession'))`);
+  assert.deepEqual({ ...quizResaved, savedAt: null }, { ...quizSaved, savedAt: null });
+  Object.assign(quizSaved, quizResaved);
+  console.log('PASS quiz: answered question + draft survive pause/reload/resume');
+
+  await view(tab, 'learning-plan');
+  await click(tab, '[data-learning-level="a1"]');
+  await click(tab, '.learning-check-card [data-check-start]');
+  await wait(tab, `document.querySelectorAll('[data-check-question]').length === 12`);
+  const firstIsInput = await evaluate(tab, `Boolean(document.querySelector('[data-check-answer="0"]'))`);
+  if (firstIsInput) await input(tab, '[data-check-answer="0"]', 'respuesta');
+  else await click(tab, '[data-check-choice="0"]');
+  const levelSaved = await levelSnapshot(tab);
+  assert.ok(levelSaved[0].value);
+  await click(tab, '[data-check-exit]');
+  await reload(tab); await view(tab, 'learning-plan');
+  await click(tab, '[data-learning-level="a1"]');
+  await click(tab, '[data-check-resume]');
+  assert.deepEqual(await levelSnapshot(tab), levelSaved, 'same questions, order and answer after resume');
+  await click(tab, '[data-check-exit]');
+  console.log('PASS level check: save/exit → reload → continue original questions/answer');
+
+  const oldTheme = await evaluate(tab, `document.documentElement.style.colorScheme`);
+  await click(tab, '#themeToggle');
+  const theme = await evaluate(tab, `document.documentElement.style.colorScheme`);
+  assert.notEqual(theme, oldTheme);
+  assert.ok(['dark', 'light'].includes(theme));
+  await reload(tab);
+  assert.equal(await evaluate(tab, `document.documentElement.style.colorScheme`), theme);
+  await click(tab, '#themeToggle');
+  assert.equal(await evaluate(tab, `document.documentElement.style.colorScheme`), oldTheme);
+  await click(tab, '#themeToggle');
+  console.log('PASS theme: both directions + persistence');
+
+  const { path, backup } = await download(tab);
+  assert.deepEqual(JSON.parse(backup.data['msg:cards']), ['tener']);
+  assert.equal(JSON.parse(backup.data['msg:textbookProgress']).lessons[1].answers['1.2:0'], 'señora');
+  assert.deepEqual(JSON.parse(backup.data['msg:quizSession']), quizSaved);
+  assert.ok(JSON.parse(backup.data['msg:learningCheckSessions']).a1);
+  await clearStorage(tab); await reload(tab);
+  await view(tab, 'cards');
+  assert.equal(await evaluate(tab, `Boolean(document.querySelector('[data-quiz-verb="tener"]'))`), false);
+  await importFile(tab, path);
+  await view(tab, 'cards');
+  await wait(tab, `Boolean(document.querySelector('[data-quiz-verb="tener"]'))`);
+  await click(tab, '[data-resume-quiz]');
+  assert.equal(await evaluate(tab, `document.querySelector('#quizQuestion').textContent`), quizQuestion);
+  assert.equal(await evaluate(tab, `document.querySelector('#quizAnswerInput').value`), 'borrador');
+  await click(tab, '[data-pause]');
+  await lesson(tab);
+  assert.equal(await evaluate(tab, `JSON.parse(localStorage.getItem('msg:textbookProgress')).lessons[1].checked['1.2:0'].correct`), true);
+  assert.equal((await answerState(tab)).answer, 'señora');
+  await view(tab, 'learning-plan');
+  await click(tab, '[data-learning-level="a1"]');
+  await click(tab, '[data-check-resume]');
+  assert.deepEqual(await levelSnapshot(tab), levelSaved);
+  await click(tab, '[data-check-exit]');
+  assert.equal(await evaluate(tab, `document.documentElement.style.colorScheme`), theme);
+  console.log('PASS UI export/download → empty storage → file-input import → restored journeys');
+
+  await cdp('Network.enable', {}, tab.sessionId);
+  await cdp('Network.setCacheDisabled', { cacheDisabled: true }, tab.sessionId);
+  await cdp('Network.emulateNetworkConditions', { offline: true, latency: 0, downloadThroughput: 0, uploadThroughput: 0 }, tab.sessionId);
+  await reload(tab);
+  assert.equal(await evaluate(tab, 'navigator.onLine'), false);
+  await view(tab, 'verbs');
+  await input(tab, '#searchInput', 'fui');
+  for (const verb of ['ser', 'ir']) await wait(tab, `Boolean(document.querySelector('#verbSearchResults [data-verb-pick="${verb}"]'))`);
+  await lesson(tab);
+  await input(tab, '[data-textbook-answer="1.2:1"]', 'jefa');
+  await click(tab, '[data-textbook-check="1.2"]');
+  await wait(tab, `document.querySelector('[data-textbook-question="1.2:1"]').classList.contains('is-correct')`);
+  await reload(tab); await lesson(tab);
+  assert.equal(await evaluate(tab, `document.querySelector('[data-textbook-answer="1.2:1"]').value`), 'jefa');
+  await cdp('Network.emulateNetworkConditions', { offline: false, latency: 0, downloadThroughput: -1, uploadThroughput: -1 }, tab.sessionId);
+  console.log('PASS offline: uncached file reload, form search, lesson/check/save/reload');
+
+  const { checkLayoutAndPerformance } = await import('./layout.mjs');
+  await checkLayoutAndPerformance(tab);
+  console.log('RESULT: PASS');
+} finally {
+  try { await stopChrome(); } finally { await rm(profile, { recursive: true, force: true }); }
+}

@@ -1,80 +1,13 @@
 #!/usr/bin/env node
 // Real Chrome, isolated profile, CDP pipe; no npm dependencies.
 import assert from 'node:assert/strict';
-import { spawn } from 'node:child_process';
-import { mkdtemp, rm, readFile } from 'node:fs/promises';
-import { tmpdir } from 'node:os';
-import { join, resolve } from 'node:path';
+import { rm, readFile } from 'node:fs/promises';
+import { resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { createServer } from 'node:http';
+import { launchChrome, stopChrome, open, evaluate, cdp, wait, reload, clearStorage, profile } from './chrome.mjs';
 
 const htmlPath = resolve('spanish-grammar.html');
-const profile = await mkdtemp(join(process.env.TMPDIR || tmpdir(), 'spanish-tabs-'));
-let chrome;
-let sequence = 0, buffer = '', stderr = '';
-const pending = new Map();
-function launchChrome() {
-  buffer = ''; stderr = '';
-  chrome = spawn(process.env.CHROME_PATH || '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome', [
-    '--headless=new', '--no-first-run', '--no-default-browser-check', '--disable-background-timer-throttling',
-    `--user-data-dir=${profile}`, '--remote-debugging-pipe', 'about:blank'
-  ], { stdio: ['ignore', 'ignore', 'pipe', 'pipe', 'pipe'] });
-  chrome.stderr.on('data', chunk => { stderr += chunk; });
-  chrome.on('error', error => { for (const { reject } of pending.values()) reject(error); });
-  chrome.stdio[4].on('data', chunk => {
-    buffer += chunk;
-    let end;
-    while ((end = buffer.indexOf('\0')) >= 0) {
-      const message = JSON.parse(buffer.slice(0, end)); buffer = buffer.slice(end + 1);
-      if (!message.id) continue;
-      const request = pending.get(message.id);
-      if (!request) continue;
-      pending.delete(message.id);
-      if (message.error) request.reject(new Error(JSON.stringify(message.error)));
-      else request.resolve(message.result);
-    }
-  });
-}
-async function stopChrome() {
-  if (!chrome.pid || chrome.exitCode !== null || chrome.signalCode !== null) return;
-  const exited = new Promise(resolve => chrome.once('exit', resolve));
-  chrome.kill('SIGTERM'); await exited;
-}
-launchChrome();
-function cdp(method, params = {}, sessionId) {
-  return new Promise((resolve, reject) => {
-    const id = ++sequence;
-    const timeout = setTimeout(() => { pending.delete(id); reject(new Error(`CDP timeout: ${method}\n${stderr.slice(-2000)}`)); }, 15000);
-    pending.set(id, { resolve: value => { clearTimeout(timeout); resolve(value); }, reject: error => { clearTimeout(timeout); reject(error); } });
-    chrome.stdio[3].write(JSON.stringify({ id, method, params, sessionId }) + '\0');
-  });
-}
-async function evaluate(tab, expression) {
-  const result = await cdp('Runtime.evaluate', { expression, awaitPromise: true, returnByValue: true }, tab.sessionId);
-  if (result.exceptionDetails) throw new Error(JSON.stringify(result.exceptionDetails));
-  return result.result.value;
-}
-async function wait(tab, expression) {
-  for (let i = 0; i < 150; i++) {
-    if (await evaluate(tab, expression)) return;
-    await new Promise(resolve => setTimeout(resolve, 30));
-  }
-  throw new Error(`Timed out: ${expression}`);
-}
-async function open(url) {
-  const { targetId } = await cdp('Target.createTarget', { url: 'about:blank' });
-  const { sessionId } = await cdp('Target.attachToTarget', { targetId, flatten: true });
-  const tab = { targetId, sessionId };
-  await cdp('Page.enable', {}, sessionId);
-  await cdp('Page.navigate', { url }, sessionId);
-  await wait(tab, `document.readyState === 'complete' && typeof openTextbookLesson === 'function'`);
-  return tab;
-}
-async function reload(tab) {
-  await evaluate(tab, 'window.__tabsReloadMarker = true');
-  await cdp('Page.reload', {}, tab.sessionId);
-  await wait(tab, `window.__tabsReloadMarker !== true && document.readyState === 'complete' && typeof openTextbookLesson === 'function'`);
-}
 async function prepare(tab, lesson) {
   await evaluate(tab, `openTextbookLesson(${lesson}); Array.from(document.querySelectorAll('[data-textbook-toggle]'), el => el.dataset.textbookToggle).forEach(id => document.querySelector('[data-textbook-toggle="' + id + '"]').click());`);
 }
@@ -84,6 +17,73 @@ function typeExpression(key, answer) {
 async function input(tab, lesson, key, answer) {
   await prepare(tab, lesson);
   await evaluate(tab, typeExpression(key, answer));
+}
+async function snapshotRegressions(a, b) {
+  await fresh(a, b);
+  await prepare(a, 1); await prepare(b, 1);
+  // Model Chrome's stale per-process cache even after a Web Lock is acquired.
+  await evaluate(b, `window.__freshGet = appStorage.get; window.__staleProgress = appStorage.get('msg:textbookProgress'); appStorage.get = function(key, fallback = null) { return key === 'msg:textbookProgress' ? window.__staleProgress ?? fallback : window.__freshGet.call(this, key, fallback); }`);
+  await input(a, 1, '1.2:0', 'señora'); await settle(a);
+  await input(b, 1, '1.2:1', 'jefa'); await settle(b);
+  await evaluate(b, 'appStorage.get = window.__freshGet');
+  await reload(a); await reload(b);
+  for (const tab of [a, b]) {
+    assert.deepEqual(field(await progress(tab), 1, '1.2:0'), ['señora', null, 0], 'stale localStorage read must not erase the other field');
+    assert.deepEqual(field(await progress(tab), 1, '1.2:1'), ['jefa', null, 0]);
+    assert.equal((await drafts(tab)).length, 0);
+  }
+  console.log('PASS deterministic stale localStorage snapshot under Web Lock');
+
+  await fresh(a, b);
+  await prepare(a, 1);
+  // Hold a real asynchronous snapshot write while another input arrives.
+  await evaluate(a, `window.__snapshotTransaction = textbookSnapshotTransaction; textbookSnapshotTransaction = function(database, value) { if (value !== undefined && !window.__writeStarted) { window.__writeStarted = true; return new Promise(resolve => { window.__releaseSnapshot = resolve; }).then(() => window.__snapshotTransaction(database, value)); } return window.__snapshotTransaction(database, value); }`);
+  await evaluate(a, typeExpression('1.2:0', 's'));
+  await wait(a, 'window.__writeStarted === true');
+  await evaluate(a, typeExpression('1.2:0', 'señora'));
+  await evaluate(a, 'window.__releaseSnapshot()'); await settle(a);
+  assert.deepEqual(field(await progress(a), 1, '1.2:0'), ['señora', null, 0], 'input during IndexedDB commit must save the newest text');
+  assert.equal((await drafts(a)).length, 0);
+  console.log('PASS next input during an unfinished IndexedDB commit');
+
+  for (const failure of ['missing', 'abort']) {
+    await fresh(a, b);
+    await prepare(a, 1);
+    await evaluate(a, failure === 'missing'
+      ? 'Object.defineProperty(window, "indexedDB", {value:undefined, configurable:true}); void 0'
+      : 'IDBObjectStore.prototype.put = function() { this.transaction.abort(); return {}; }');
+    await evaluate(a, typeExpression('1.2:0', 'durable draft')); await settle(a);
+    assert.equal(await evaluate(a, 'localStorage.getItem("msg:textbookProgress")'), null);
+    assert.equal((await drafts(a))[0].value.after[0], 'durable draft');
+    assert.equal(await evaluate(a, '!document.querySelector("#textbookSyncNotice").hidden'), true);
+    await evaluate(a, 'window.alert = message => { window.__snapshotWarning = message; }');
+    const exported = await backup(a);
+    assert.equal(Object.keys(exported.data).filter(key => key.startsWith('msg:textbookDraft:')).length, 1);
+    await reload(a);
+    assert.equal((await drafts(a))[0].value.after[0], 'durable draft');
+  }
+  console.log('PASS missing/aborted IndexedDB: durable draft, warning, JSON export, reload');
+
+  await fresh(a, b);
+  await prepare(a, 1); await prepare(b, 1);
+  for (let round = 0; round < 300; round++) {
+    await Promise.all([a, b].map((tab, index) => evaluate(tab, `(async () => { textbookLessonState(1).answers['1.2:${index}'] = '${round}'; await saveTextbookProgress(); })()`)));
+    // No sleeps or retries: inspect both snapshots after the two commits finish.
+    for (const tab of [a, b]) {
+      const saved = await progress(tab);
+      assert.equal(saved.lessons[1]?.answers['1.2:0'], String(round), `left field, round ${round}`);
+      assert.equal(saved.lessons[1]?.answers['1.2:1'], String(round), `right field, round ${round}`);
+      assert.equal((await drafts(tab)).length, 0, `no lost write disguised as a draft, round ${round}`);
+    }
+  }
+  await reload(a); await reload(b);
+  for (const tab of [a, b]) {
+    const saved = await progress(tab);
+    assert.equal(saved.lessons[1].answers['1.2:0'], '299');
+    assert.equal(saved.lessons[1].answers['1.2:1'], '299');
+  }
+  console.log('PASS 300 simultaneous Chrome rounds + both tabs reloaded');
+  await fresh(a, b);
 }
 async function followupRegressions(a, b) {
   for (const [writer, stale] of [[a, b], [b, a]]) {
@@ -178,14 +178,21 @@ async function resolveSaved(tab) {
 }
 async function fresh(a, b) {
   await settle(a); await settle(b);
-  await evaluate(a, 'localStorage.clear()'); await reload(a); await reload(b);
+  await clearStorage(a); await reload(a); await reload(b);
 }
+
 async function check(tab, exercise) {
   await evaluate(tab, `document.querySelector('[data-textbook-check="${exercise}"]').click()`); await settle(tab);
   await new Promise(resolve => setTimeout(resolve, 80));
 }
 async function importBackup(tab, backup) {
+  const previous = (await cdp('Page.getFrameTree', {}, tab.sessionId)).frameTree.frame.loaderId;
   await evaluate(tab, `window.__tabsReloadMarker = true; window.confirm = () => true; window.alert = message => { throw Error(message); }; void importProgress({text: async () => ${JSON.stringify(JSON.stringify(backup))}})`);
+  // Wait for the navigation commit via CDP, not JS in the departing context.
+  const deadline = Date.now() + 5000;
+  while ((await cdp('Page.getFrameTree', {}, tab.sessionId)).frameTree.frame.loaderId === previous) {
+    if (Date.now() >= deadline) throw Error('import did not reload the document');
+  }
   await wait(tab, `window.__tabsReloadMarker !== true && document.readyState === 'complete' && typeof openTextbookLesson === 'function'`);
 }
 async function drafts(tab) { await settle(tab); return evaluate(tab, 'textbookDrafts()'); }
@@ -198,22 +205,37 @@ async function backup(tab) {
   return evaluate(tab, `(async () => { URL.createObjectURL = blob => { window.__testBackupBlob = blob; return 'blob:test'; }; HTMLAnchorElement.prototype.click = () => {}; await exportProgress(); return JSON.parse(await window.__testBackupBlob.text()); })()`);
 }
 async function progress(tab) { await settle(tab); return evaluate(tab, 'readTextbookProgress()'); }
-const html = await readFile(htmlPath);
+let html;
 const server = createServer((_req, res) => { res.setHeader('Content-Type', 'text/html; charset=utf-8'); res.end(html); });
-await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
-const modes = [pathToFileURL(htmlPath).href, `http://localhost:${server.address().port}/spanish-grammar.html`];
 try {
+  html = await readFile(htmlPath);
+  await new Promise((resolve, reject) => { server.once('error', reject); server.listen(0, '127.0.0.1', resolve); });
+  const modes = [pathToFileURL(htmlPath).href, `http://127.0.0.1:${server.address().port}/spanish-grammar.html`];
+  launchChrome();
   console.log('Chrome:', (await cdp('Browser.getVersion')).product);
   for (const url of modes) {
     const a = await open(url);
-    await evaluate(a, 'localStorage.clear()'); await reload(a);
+    await clearStorage(a); await reload(a);
     const b = await open(url);
+    await snapshotRegressions(a, b);
     await input(a, 1, '1.2:0', 'guardado'); await settle(a);
     await input(b, 1, '1.2:0', 'antes'); await settle(b);
     const oldBackup = await backup(b);
-    await evaluate(b, typeExpression('1.2:0', 'después')); await settle(b);
-    await importBackup(b, oldBackup);
-    assert.deepEqual((await drafts(b)).map(d => d.value.after[0]).sort(), ['antes', 'después']);
+    // Pause A's import after its IndexedDB write. B must keep its newer draft revision.
+    await evaluate(a, `const originalTransaction = textbookSnapshotTransaction;
+      textbookSnapshotTransaction = async (db, progress) => {
+        const result = await originalTransaction(db, progress);
+        if (progress) await new Promise(resolve => { window.resumeImport = resolve; });
+        return result;
+      }`);
+    const importing = importBackup(a, oldBackup);
+    await wait(a, 'typeof window.resumeImport === "function"');
+    await evaluate(b, typeExpression('1.2:0', 'después'));
+    await wait(a, `textbookDrafts().some(d => d.value.after[0] === 'después')`);
+    await evaluate(a, 'window.resumeImport()');
+    await importing;
+    await settle(b);
+    assert.deepEqual((await drafts(a)).map(d => d.value.after[0]).sort(), ['antes', 'después']);
     await importBackup(b, oldBackup);
     assert.equal((await drafts(b)).length, 2, 'reimport must not duplicate drafts');
     await fresh(a, b);
@@ -363,14 +385,6 @@ try {
     console.log('PASS no Web Locks: separate durable draft, no unsafe snapshot overwrite');
 
     await fresh(a, b);
-    await evaluate(a, 'state.cards = ["ser"]; persist("cards")');
-    await evaluate(b, 'state.cards = ["estar"]; persist("cards")');
-    assert.deepEqual(await evaluate(b, 'JSON.parse(localStorage.getItem("msg:cards"))'), ['estar']);
-    await evaluate(a, 'state.learningChecks = {A1:{passed:true}}; persist("learningChecks")');
-    await evaluate(b, 'state.learningChecks = {A2:{passed:true}}; persist("learningChecks")');
-    assert.deepEqual(Object.keys(await evaluate(b, 'JSON.parse(localStorage.getItem("msg:learningLevelChecks"))')), ['A2']);
-    console.log('KNOWN RISK (outside 01.1): favorites and level checks still replace stale snapshots');
-    await fresh(a, b);
     await input(a, 1, '1.2:0', 'señora'); await check(a, '1.2');
     await input(b, 2, '2.2:0', 'la gata'); await settle(b);
     const restartBackup = await backup(a);
@@ -379,17 +393,16 @@ try {
     saved = await progress(restarted);
     assert.deepEqual(field(saved, 1, '1.2:0'), ['señora', true, 1]);
     assert.deepEqual(field(saved, 2, '2.2:0'), ['la gata', null, 0]);
-    await evaluate(restarted, 'localStorage.clear()'); await reload(restarted);
+    await clearStorage(restarted); await reload(restarted);
     await importBackup(restarted, restartBackup);
     saved = await progress(restarted);
     assert.deepEqual(field(saved, 1, '1.2:0'), ['señora', true, 1]);
     assert.deepEqual(field(saved, 2, '2.2:0'), ['la gata', null, 0]);
     console.log('PASS real Chrome restart + JSON transfer into empty storage');
-    await evaluate(restarted, 'localStorage.clear()');
+    await clearStorage(restarted);
     await cdp('Target.closeTarget', { targetId: restarted.targetId });
   }
 } finally {
   await new Promise(resolve => server.close(resolve));
-  await stopChrome();
-  await rm(profile, { recursive: true, force: true });
+  try { await stopChrome(); } finally { await rm(profile, { recursive: true, force: true }); }
 }

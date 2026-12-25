@@ -2741,6 +2741,40 @@ const storageFactory = new Function("window", "document", "URL", "Blob", "setTim
 function storageFixture(initial = {}, failProbe = false, clock = Date) {
   const data = new Map(Object.entries(initial));
   const controls = { failSet: () => false, failRemove: () => false, reloads: 0, confirms: 0, alerts: [], blob: null, clicks: 0, notice: { hidden: true } };
+  const snapshots = new Map();
+  const database = {
+    createObjectStore() {}, close() {},
+    transaction() {
+      const transaction = {
+        objectStore() {
+          const requestFor = (key, value, writing) => {
+            const request = {};
+            queueMicrotask(() => {
+              if (controls.failSnapshot === (writing ? "write" : "read")) {
+                transaction.error = new Error("IndexedDB transaction aborted");
+                transaction.onabort();
+                return;
+              }
+              if (writing) snapshots.set(key, structuredClone(value));
+              request.result = writing ? key : structuredClone(snapshots.get(key));
+              transaction.oncomplete();
+            });
+            return request;
+          };
+          return { get: (key) => requestFor(key, undefined, false), put: (value, key) => requestFor(key, value, true) };
+        }
+      };
+      return transaction;
+    }
+  };
+  const indexedDB = { open() {
+    const request = { result: database };
+    queueMicrotask(() => {
+      if (controls.failSnapshot === "open") request.onerror();
+      else request.onsuccess();
+    });
+    return request;
+  } };
   const local = {
     getItem(key) { return data.get(key) ?? null; },
     setItem(key, value) {
@@ -2758,6 +2792,7 @@ function storageFixture(initial = {}, failProbe = false, clock = Date) {
   const win = {
     navigator: { locks: { request: async (_name, write) => write() } },
     crypto: require("node:crypto").webcrypto,
+    indexedDB,
     localStorage: local,
     confirm() { controls.confirms += 1; return true; },
     alert(message) { controls.alerts.push(message); },
@@ -2775,7 +2810,7 @@ function storageFixture(initial = {}, failProbe = false, clock = Date) {
   };
   const urls = { createObjectURL(blob) { controls.blob = blob; return "blob:test"; }, revokeObjectURL() {} };
   const api = storageFactory(win, doc, urls, Blob, () => {}, () => {}, { escape: String }, clock);
-  return { api, data, controls };
+  return { api, data, controls, snapshots, win };
 }
 
 const backupFile = (data, version = 1) => ({ text: async () => JSON.stringify({ format: "spanish-grammar-backup", version, data }) });
@@ -2824,6 +2859,87 @@ const STORAGE_CASES = [
     const { api } = storageFixture();
     assert.deepEqual(api.normalizeTextbookProgress({ version: 1, lessons: {} }), { version: 2, lessons: {} });
     assert.deepEqual(api.normalizeTextbookProgress({ version: 2, lessons: {}, sync: { epoch: 5, resets: {1:"ok", 126:"bad", 2:[] } } }).sync, { epoch:"", resets:{1:"ok"} });
+  }],
+  ["authoritative snapshot merges independent fields despite a stale localStorage cache", async () => {
+    const { api, data, snapshots } = storageFixture();
+    const authoritative = { version: 2, lessons: { 1: { answers: { "1.2:0": "señora" }, checked: { "1.2:0": { correct: true } }, attempts: { "1.2:0": 3 } } } };
+    snapshots.set("origin", authoritative);
+    api.state.textbookProgress.lessons[1] = { answers: { "1.2:1": "jefa" }, checked: {}, attempts: {} };
+    await api.saveTextbookProgress();
+    const saved = JSON.parse(data.get("msg:textbookProgress"));
+    assert.equal(saved.lessons[1].answers["1.2:1"], "jefa");
+    assert.equal(saved.lessons[1].answers["1.2:0"], "señora");
+    assert.deepEqual(saved.lessons[1].checked, authoritative.lessons[1].checked);
+    assert.deepEqual(saved.lessons[1].attempts, authoritative.lessons[1].attempts);
+    assert.deepEqual(snapshots.get("origin"), saved);
+    assert.deepEqual(api.textbookDrafts(), []);
+  }],
+  ["authoritative conflicts and import/reset barriers cannot be bypassed by stale localStorage", async () => {
+    for (const sync of [undefined, { epoch: "imported", resets: {} }, { epoch: "", resets: { 1: "reset" } }]) {
+      const { api, data, snapshots } = storageFixture();
+      const authoritative = { version: 2, lessons: { 1: { answers: { "1.2:0": "saved" }, checked: {}, attempts: {} } }, ...(sync ? { sync } : {}) };
+      snapshots.set("origin", authoritative);
+      api.state.textbookProgress.lessons[1] = { answers: { [sync ? "1.2:1" : "1.2:0"]: "stale" }, checked: {}, attempts: {} };
+      await api.saveTextbookProgress();
+      assert.equal(data.has("msg:textbookProgress"), false);
+      assert.deepEqual(snapshots.get("origin"), authoritative);
+      assert.equal(api.textbookDrafts().length, 1);
+    }
+  }],
+  ["export reads the authoritative snapshot rather than a stale localStorage projection", async () => {
+    const { api, snapshots, controls } = storageFixture({ "msg:textbookProgress": '{"version":2,"lessons":{}}' });
+    snapshots.set("origin", { version: 2, lessons: { 1: { answers: { "1.2:0": "fresh" }, checked: {}, attempts: {} } } });
+    await api.exportProgress();
+    const exported = JSON.parse(await controls.blob.text());
+    assert.deepEqual(JSON.parse(exported.data["msg:textbookProgress"]), snapshots.get("origin"));
+    assert.equal(controls.alerts.length, 0);
+  }],
+  ["unavailable or aborted IndexedDB preserves drafts and permits recovery export", async () => {
+    for (const failure of ["missing", "open", "read", "write"]) {
+      const { api, data, snapshots, controls, win } = storageFixture();
+      if (failure === "missing") win.indexedDB = undefined;
+      else controls.failSnapshot = failure;
+      api.state.textbookProgress.lessons[1] = { answers: { "1.2:0": "recover me" }, checked: {}, attempts: {} };
+      await api.saveTextbookProgress();
+      assert.equal(data.has("msg:textbookProgress"), false, failure);
+      assert.equal(snapshots.size, 0, failure);
+      assert.equal(api.textbookDrafts()[0].value.after[0], "recover me", failure);
+      await api.exportProgress();
+      const exported = JSON.parse(await controls.blob.text());
+      assert.equal(Object.keys(exported.data).filter(key => key.startsWith("msg:textbookDraft:")).length, 1, failure);
+      if (failure !== "write") assert.match(controls.alerts[0], /авторитетный снимок/, failure);
+    }
+  }],
+  ["failed localStorage projection rolls back authority without discarding the draft", async () => {
+    const { api, snapshots, controls } = storageFixture();
+    const before = { version: 2, lessons: {} };
+    snapshots.set("origin", before);
+    controls.failSet = key => key === "msg:textbookProgress";
+    api.state.textbookProgress.lessons[1] = { answers: { "1.2:0": "recover me" }, checked: {}, attempts: {} };
+    await api.saveTextbookProgress();
+    assert.deepEqual(snapshots.get("origin"), before);
+    assert.equal(api.textbookDrafts()[0].value.after[0], "recover me");
+  }],
+  ["failed import projection leaves the previous authoritative progress intact", async () => {
+    const { api, data, snapshots, controls } = storageFixture({ "msg:cards": '["ser"]' });
+    const before = { version: 2, lessons: {} };
+    snapshots.set("origin", before);
+    controls.failSet = key => key === "msg:textbookProgress";
+    await api.importProgress(backupFile({ "msg:cards": '["estar"]', "msg:textbookProgress": '{"version":1,"lessons":{}}' }));
+    assert.deepEqual(snapshots.get("origin"), before);
+    assert.equal(data.get("msg:cards"), '["ser"]');
+    assert.equal(controls.reloads, 0);
+    assert.match(controls.alerts[0], /Не удалось загрузить прогресс/);
+  }],
+  ["file snapshots are scoped to the file path", async () => {
+    const { api, snapshots, win } = storageFixture();
+    win.location.protocol = "file:";
+    win.location.pathname = "/one/spanish-grammar.html";
+    api.state.textbookProgress.lessons[1] = { answers: { "1.2:0": "one" }, checked: {}, attempts: {} };
+    await api.saveTextbookProgress();
+    assert.equal(snapshots.size, 1);
+    assert.equal(snapshots.get(win.location.pathname).lessons[1].answers["1.2:0"], "one");
+    assert.equal(snapshots.has("origin"), false);
   }],
   ["malformed imported drafts cannot become writable operations", () => {
     const { api } = storageFixture({ "msg:textbookDraft:bad": JSON.stringify({lessonId:"__proto__",key:"x",after:["unsafe"]}) });

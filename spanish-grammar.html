@@ -4454,13 +4454,14 @@ select {
       </nav>
 
       <p id="viewAnnouncer" class="sr-only" role="status" aria-live="polite"></p>
+      <aside class="textbook-sync storage-notice" id="textbookSyncNotice" aria-label="Конфликты прогресса учебника" hidden></aside>
       <aside class="storage-notice" id="storageNotice" hidden>
         <p role="status">Прогресс сохраняется только в этой вкладке. Скачайте резервную копию перед закрытием страницы.</p>
         <button class="small-button" id="storageExportButton" type="button">Скачать прогресс</button>
       </aside>
       <section id="content" class="content"></section>
       <footer class="app-footer">
-        <span>Версия MVP 2.06 · обновлено: 31.10.2026 10:38 CET</span>
+        <span>Версия MVP 2.07 · обновлено: 25.12.2026 19:55 CET</span>
         <a href="mailto:m.g.manoli@gmail.com">Написать автору</a>
         <span class="footer-backup">
           <button class="small-button" id="exportProgressButton" type="button" title="Скачать JSON-файл с избранным, статистикой, прогрессом учебника и плана">Сохранить прогресс</button>
@@ -10494,7 +10495,7 @@ const appStorage = (() => {
           if (backend.getItem(key) !== value) throw new Error("Запись не сохранилась.");
         }
         for (const key of previous.keys()) {
-          if (next.has(key)) continue;
+          if (next.has(key) || key.startsWith("msg:textbookDraft:")) continue;
           touched.push(key);
           backend.removeItem(key);
           if (backend.getItem(key) !== null) throw new Error("Удаление не сохранилось.");
@@ -10589,7 +10590,27 @@ function normalizeTextbookProgress(stored) {
       attempts: pickEntries(lesson.attempts, (count) => storedNumber(count, null) !== null)
     };
   });
-  return { version: 2, lessons };
+  const progress = { version: 2, lessons };
+  if (isPlainObject(stored.sync)) progress.sync = {
+    epoch: typeof stored.sync.epoch === "string" ? stored.sync.epoch : "",
+    resets: Object.fromEntries(Object.entries(pickEntries(stored.sync.resets, (token) => typeof token === "string")).filter(([id]) => allowedLessonIds.has(id)))
+  };
+  if (progress.sync && isPlainObject(stored.sync.fields)) progress.sync.fields = pickEntries(stored.sync.fields, (token) => typeof token === "string");
+  return progress;
+}
+
+function normalizeTextbookDraft(value) {
+  if (!isPlainObject(value) || !/^\d+$/u.test(value.lessonId) || Number(value.lessonId) < 1 || Number(value.lessonId) > TEXTBOOK_LAST_LESSON_ID
+    || !Array.isArray(value.barrier) || ![2, 3].includes(value.barrier.length) || !value.barrier.every((part) => typeof part === "string")) return null;
+  if (value.barrier.length === 2) value = { ...value, barrier: [...value.barrier, ""] };
+  const validField = (field) => Array.isArray(field) && field.length === 3
+    && (field[0] === null || typeof field[0] === "string")
+    && (field[1] === null || (isPlainObject(field[1]) && typeof field[1].correct === "boolean"))
+    && (field[2] === null || (Number.isFinite(field[2]) && field[2] >= 0));
+  if (value.key === null) return typeof value.resetToken === "string" && Array.isArray(value.after) && value.after.length === 1 && value.after[0] === null ? value : null;
+  if (typeof value.key !== "string" || !/^\d+\.\d+:\d+$/u.test(value.key) || value.key.split(".")[0] !== value.lessonId
+    || !validField(value.before) || !validField(value.after)) return null;
+  return value;
 }
 
 // Нормализаторы: значения из localStorage (и из импортированного файла) читаются здесь, а не в state как есть.
@@ -17467,7 +17488,7 @@ function saveLearningCheckResult(levelId, percent) {
   const record = { ...(state.learningChecks[levelId] || {}) };
   record.last = percent;
   record.best = Math.max(record.best || 0, percent);
-  if (percent >= LEARNING_CHECK_PASS_SHARE * 100 && !record.passedAt) record.passedAt = new Date().toISOString().slice(0, 10);
+  if (percent >= LEARNING_CHECK_PASS_SHARE * 100 && !record.passedAt) record.passedAt = dayKey();
   state.learningChecks[levelId] = record;
   persist("learningChecks");
 }
@@ -17760,9 +17781,169 @@ function textbookLessonState(lessonId) {
   return state.textbookProgress.lessons[id];
 }
 
-function saveTextbookProgress() {
-  persist("textbookProgress");
+// Web Locks координируют и file://, и localhost. Без них общий снимок не перезаписываем:
+// отдельные ключи черновиков не сталкиваются; их можно скачать даже при отказе записи.
+const TEXTBOOK_WRITE_LOCK = "msg:textbook-progress";
+const TEXTBOOK_DRAFT_PREFIX = "msg:textbookDraft:";
+let textbookWriteQueue = Promise.resolve();
+let textbookSavedSnapshot = readTextbookProgress();
+const textbookDraftKeys = new Map();
+const textbookAcceptedBarriers = new Map();
+
+// getRandomValues доступен и в небезопасном контексте, где нет randomUUID и Web Locks.
+function textbookSyncToken() {
+  return Array.from(window.crypto.getRandomValues(new Uint32Array(4)), (part) => part.toString(16).padStart(8, "0")).join("");
 }
+
+function textbookField(progress, lessonId, key) {
+  const saved = progress.lessons[lessonId];
+  return [saved?.answers[key] ?? null, saved?.checked[key] ?? null, saved?.attempts[key] ?? null];
+}
+
+function textbookBarrier(progress, lessonId, key = null) {
+  return [progress.sync?.epoch || "", progress.sync?.resets[lessonId] || "", key ? progress.sync?.fields?.[lessonId + ":" + key] || "" : ""];
+}
+
+function textbookSetField(progress, lessonId, key, values) {
+  const saved = progress.lessons[lessonId] ||= { answers: {}, checked: {}, attempts: {} };
+  ["answers", "checked", "attempts"].forEach((name, index) => {
+    if (values[index] === null) delete saved[name][key];
+    else saved[name][key] = values[index];
+  });
+}
+
+function withTextbookWriteLock(write) {
+  const locks = window.navigator?.locks;
+  if (!locks?.request) return Promise.reject(new Error("Координация вкладок недоступна. Черновик сохранён отдельно; скачайте прогресс."));
+  return locks.request(TEXTBOOK_WRITE_LOCK, write);
+}
+
+function textbookDrafts() {
+  return appStorage.keys(TEXTBOOK_DRAFT_PREFIX).map((id) => ({ id, value: normalizeTextbookDraft(readStoredJSON(id, null)) }))
+    .filter(({ value }) => value !== null);
+}
+
+function renderTextbookSyncNotice(message = "") {
+  const notice = document.querySelector("#textbookSyncNotice");
+  if (!notice) return;
+  const drafts = textbookDrafts();
+  notice.hidden = !drafts.length && !message;
+  const latest = readTextbookProgress();
+  notice.innerHTML = html`<p role="status">${message || textbookUi("Есть несохранённые изменения или конфликт вкладок. Черновики не заменяют импорт и сброс; скачайте прогресс перед закрытием.", "Hay borradores o un conflicto entre pestañas. No sustituyen una importación o un reinicio; descarga el progreso antes de cerrar.")}</p>${drafts.map(({ id, value }) => {
+    const barrierChanged = !sameJSONValue(textbookBarrier(latest, value.lessonId, value.key), value.barrier);
+    const saved = value.key ? textbookField(latest, value.lessonId, value.key)[0] : null;
+    return html`<div><p>${textbookUi("Урок", "Lección")} ${value.lessonId}, ${value.key || textbookUi("сброс", "reinicio")}. ${textbookUi("Черновик", "Borrador")}: <b>${value.after[0] ?? "—"}</b>; ${textbookUi("сохранено", "guardado")}: <b>${saved ?? "—"}</b>. ${barrierChanged ? textbookUi("В другой вкладке был сброс или импорт. Скачайте черновик, затем примите сохранённое; для нового ответа введите его заново.", "Otra pestaña reinició o importó el progreso. Descarga el borrador y acepta lo guardado; para responder de nuevo, escribe otra vez.") : ""}</p><button class="small-button" type="button" data-textbook-resolve="${id}" data-textbook-resolution="saved">${textbookUi("Принять сохранённое", "Usar lo guardado")}</button> <button class="small-button" type="button" data-textbook-resolve="${id}" data-textbook-resolution="draft" ${barrierChanged ? "disabled" : ""}>${textbookUi("Сохранить мой ответ вместо него", "Guardar mi respuesta en su lugar")}</button></div>`;
+  })}`;
+}
+
+async function commitTextbookChange(id, change, force = false) {
+  await withTextbookWriteLock(() => {
+    if (!appStorage.persistent) throw new Error("Хранилище недоступно. Черновик остаётся в этой вкладке; скачайте прогресс.");
+    const currentDraft = normalizeTextbookDraft(readStoredJSON(id, null));
+    if (!currentDraft || currentDraft.revision !== change.revision) return;
+    const latest = readTextbookProgress();
+    const barrierChanged = !sameJSONValue(textbookBarrier(latest, change.lessonId, change.key), change.barrier);
+    // Даже явный выбор черновика не отменяет импорт/сброс: сначала принять новое состояние.
+    if (barrierChanged || (!force && change.key && !sameJSONValue(textbookField(latest, change.lessonId, change.key), change.before))) return;
+    if (change.key) {
+      textbookSetField(latest, change.lessonId, change.key, change.after);
+      if (change.clearToken) {
+        latest.sync ||= { epoch: "", resets: {} };
+        latest.sync.fields ||= {};
+        latest.sync.fields[change.lessonId + ":" + change.key] = change.clearToken;
+      }
+    } else {
+      delete latest.lessons[change.lessonId];
+      latest.sync ||= { epoch: "", resets: {} };
+      latest.sync.resets[change.lessonId] = change.resetToken;
+    }
+    appStorage.set("msg:textbookProgress", JSON.stringify(latest));
+    if (!appStorage.persistent) throw new Error("Не удалось записать прогресс. Черновик доступен для скачивания.");
+    appStorage.remove(id);
+  });
+}
+
+function saveTextbookProgress(resetLessonId = null, clearedFields = []) {
+  const before = textbookSavedSnapshot;
+  const after = normalizeTextbookProgress(state.textbookProgress);
+  const changes = [];
+  if (resetLessonId !== null) {
+    const lessonId = String(resetLessonId);
+    const resetToken = textbookSyncToken();
+    changes.push({ lessonId, key: null, before: before.lessons[lessonId] || null, after: [null], barrier: textbookBarrier(before, lessonId), resetToken });
+    after.sync ||= { epoch: "", resets: {} };
+    after.sync.resets[lessonId] = resetToken;
+    state.textbookProgress.sync = after.sync;
+    for (const fieldId of textbookAcceptedBarriers.keys()) if (fieldId.startsWith(lessonId + ":")) textbookAcceptedBarriers.delete(fieldId);
+  } else {
+    const lessonIds = new Set([...Object.keys(before.lessons), ...Object.keys(after.lessons)]);
+    for (const lessonId of lessonIds) {
+      const keys = new Set([before.lessons[lessonId], after.lessons[lessonId]].flatMap((lesson) => lesson ? ["answers", "checked", "attempts"].flatMap((name) => Object.keys(lesson[name])) : []));
+      for (const key of keys) {
+        const previous = textbookField(before, lessonId, key);
+        const next = textbookField(after, lessonId, key);
+        if (!sameJSONValue(previous, next)) {
+          const change = { lessonId, key, before: previous, after: next, barrier: textbookAcceptedBarriers.get(lessonId + ":" + key) || textbookBarrier(before, lessonId, key) };
+          if (clearedFields.includes(key)) {
+            change.clearToken = textbookSyncToken();
+            after.sync ||= { epoch: "", resets: {} };
+            after.sync.fields ||= {};
+            after.sync.fields[lessonId + ":" + key] = change.clearToken;
+          }
+          changes.push(change);
+        }
+      }
+    }
+  }
+  textbookSavedSnapshot = after;
+  if (after.sync) state.textbookProgress.sync = after.sync;
+  for (const change of changes) {
+    const fieldId = change.lessonId + ":" + change.key;
+    if (!textbookDraftKeys.has(fieldId)) textbookDraftKeys.set(fieldId, TEXTBOOK_DRAFT_PREFIX + textbookSyncToken());
+    const id = textbookDraftKeys.get(fieldId);
+    const pending = normalizeTextbookDraft(readStoredJSON(id, null));
+    // Последняя буква заменяет черновик этой вкладки, но не его исходную точку сравнения.
+    if (pending && change.key) {
+      change.before = pending.before;
+      change.barrier = pending.barrier;
+      if (pending.clearToken) change.clearToken = pending.clearToken;
+    }
+    if (change.clearToken) textbookAcceptedBarriers.set(fieldId, [...change.barrier.slice(0, 2), change.clearToken]);
+    change.revision = textbookSyncToken();
+    appStorage.set(id, JSON.stringify(change));
+    textbookWriteQueue = textbookWriteQueue.then(() => commitTextbookChange(id, change))
+      .then(() => renderTextbookSyncNotice()).catch((error) => renderTextbookSyncNotice(error.message));
+  }
+  return textbookWriteQueue;
+}
+
+onDelegated("click", ".textbook-sync [data-textbook-resolve]", (_event, target) => {
+  const id = target.dataset.textbookResolve;
+  const change = textbookDrafts().find((draft) => draft.id === id)?.value;
+  if (!change) return;
+  textbookWriteQueue = textbookWriteQueue.then(async () => {
+    const currentDraft = normalizeTextbookDraft(readStoredJSON(id, null));
+    if (!currentDraft || currentDraft.revision !== change.revision) return;
+    if (target.dataset.textbookResolution === "draft") await commitTextbookChange(id, change, true);
+    else appStorage.remove(id);
+    if (appStorage.get(id) === null && change.key) {
+      const latest = readTextbookProgress();
+      const saved = textbookField(latest, change.lessonId, change.key);
+      textbookSetField(state.textbookProgress, change.lessonId, change.key, saved);
+      textbookSetField(textbookSavedSnapshot, change.lessonId, change.key, saved);
+      textbookAcceptedBarriers.set(change.lessonId + ":" + change.key, textbookBarrier(latest, change.lessonId, change.key));
+    }
+    // Остальные черновики остаются в state; принятие одного поля не меняет их базу.
+    if (!textbookDrafts().length) {
+      state.textbookProgress = readTextbookProgress();
+      textbookSavedSnapshot = normalizeTextbookProgress(state.textbookProgress);
+      textbookAcceptedBarriers.clear();
+    }
+    state.textbookVisibleFeedback = {};
+    if (state.view === "textbook") rerenderAndFocus(renderTextbook, change.key ? attrSelector("data-textbook-answer", change.key) : "[data-textbook-catalog]", { keepScroll: true });
+    renderTextbookSyncNotice();
+  }).catch((error) => renderTextbookSyncNotice(error.message));
+});
 
 // Знаки препинания и кавычки на проверку не влияют: «sí la tengo» засчитывается за «Sí, la tengo.». Тильды влияют.
 function normalizeTextbookAnswer(value) {
@@ -18193,15 +18374,17 @@ onDelegated("click", inTextbook("[data-textbook-retry]"), () => {
   if (!lesson) return;
   if (!window.confirm(textbookUi("Очистить неверные ответы, чтобы повторить их?", "¿Borrar las respuestas incorrectas para repetirlas?"))) return;
   const saved = textbookLessonState(lesson.id);
+  const clearedFields = [];
   lesson.exercises.forEach((exercise) => exercise.items.forEach((_, index) => {
     const key = textbookQuestionKey(exercise.id, index);
     if (!saved.checked[key]?.correct) {
+      if (Object.hasOwn(saved.answers, key) || Object.hasOwn(saved.checked, key)) clearedFields.push(key);
       delete saved.answers[key];
       delete saved.checked[key];
     }
   }));
   state.textbookVisibleFeedback = {};
-  saveTextbookProgress();
+  saveTextbookProgress(null, clearedFields);
   renderTextbook();
 });
 onDelegated("click", inTextbook("[data-textbook-reset]"), () => {
@@ -18209,7 +18392,7 @@ onDelegated("click", inTextbook("[data-textbook-reset]"), () => {
   if (!lesson || !window.confirm(textbookUi("Сбросить ответы и результат этого урока?", "¿Reiniciar las respuestas y el resultado de esta lección?"))) return;
   delete state.textbookProgress.lessons[String(lesson.id)];
   state.textbookVisibleFeedback = {};
-  saveTextbookProgress();
+  saveTextbookProgress(lesson.id);
   renderTextbook();
 });
 
@@ -20334,12 +20517,15 @@ function progressBackup() {
   return { format: BACKUP_FORMAT, version: 1, exportedAt: new Date().toISOString(), data, recovered };
 }
 
-function exportProgress() {
-  const backup = progressBackup();
+async function exportProgress() {
+  await textbookWriteQueue;
+  // Чтение снимка тоже координируется: в другой вкладке может завершаться запись.
+  const backup = window.navigator?.locks?.request && appStorage.persistent
+    ? await withTextbookWriteLock(progressBackup) : progressBackup();
   const blob = new Blob([JSON.stringify(backup, null, 2)], { type: "application/json" });
   const link = document.createElement("a");
   link.href = URL.createObjectURL(blob);
-  link.download = `spanish-grammar-progress-${new Date().toISOString().slice(0, 10)}.json`;
+  link.download = `spanish-grammar-progress-${dayKey()}.json`;
   document.body.appendChild(link);
   link.click();
   link.remove();
@@ -20394,7 +20580,27 @@ async function importProgress(file) {
   const date = parsed.exportedAt && !Number.isNaN(exportedDate.getTime()) ? exportedDate.toLocaleString("ru-RU") : "неизвестной даты";
   if (!window.confirm(`Загрузить копию от ${date}? Текущие избранное, статистика, прогресс и настройки будут заменены.`)) return;
   try {
-    appStorage.replace(parsed.entries);
+    await textbookWriteQueue;
+    await withTextbookWriteLock(() => {
+      const entries = new Map(parsed.entries);
+      // Импорт — барьер даже для старого JSON без метаданных координации.
+      const imported = normalizeTextbookProgress(JSON.parse(entries.get("msg:textbookProgress") || "null"));
+      imported.sync = { epoch: textbookSyncToken(), resets: {} };
+      entries.set("msg:textbookProgress", JSON.stringify(imported));
+      // Открытые вкладки продолжают писать по прежнему ID. Если копия старее,
+      // оставляем локальному черновику его ID, а версию из файла сохраняем отдельно.
+      const localDrafts = new Map(appStorage.keys(TEXTBOOK_DRAFT_PREFIX).map((id) => [id, appStorage.get(id)]));
+      const retained = new Set(localDrafts.values());
+      for (const [id, value] of localDrafts) {
+        const fromFile = entries.get(id);
+        if (fromFile !== undefined && !retained.has(fromFile)) {
+          entries.set(TEXTBOOK_DRAFT_PREFIX + textbookSyncToken(), fromFile);
+          retained.add(fromFile);
+        }
+        entries.set(id, value);
+      }
+      appStorage.replace([...entries]);
+    });
   } catch (error) {
     window.alert(`Не удалось загрузить прогресс: ${error.message}`);
     return;
@@ -20407,6 +20613,7 @@ function updateStorageNotice() {
 }
 
 appStorage.onStatusChange(updateStorageNotice);
+renderTextbookSyncNotice();
 $("#storageExportButton").addEventListener("click", exportProgress);
 $("#exportProgressButton").addEventListener("click", exportProgress);
 $("#importProgressButton").addEventListener("click", () => $("#importProgressInput").click());
@@ -20466,6 +20673,10 @@ if ("IntersectionObserver" in window) {
   }, { threshold: 0.05 });
   footerObserver.observe(document.querySelector(".app-footer"));
 }
+
+window.addEventListener("storage", (event) => {
+  if (event.key === null || event.key === "msg:textbookProgress" || event.key.startsWith(TEXTBOOK_DRAFT_PREFIX)) renderTextbookSyncNotice();
+});
 
 window.addEventListener("hashchange", () => {
   if (!applyRouteHash()) {

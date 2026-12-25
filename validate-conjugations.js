@@ -2734,11 +2734,11 @@ for (const [dataName, data] of Object.entries(staticData)) {
 // Выполняем реальные функции HTML, подменяя только браузерные API ввода-вывода.
 const assert = require("node:assert/strict");
 const backupCode = fullScriptCode.slice(fullScriptCode.indexOf("const BACKUP_FORMAT ="), fullScriptCode.indexOf('$("#exportProgressButton").addEventListener'));
-const storageFactory = new Function("window", "document", "URL", "Blob", "setTimeout", "requestAnimationFrame", "CSS",
-  jsCode + "\n" + backupCode + "\nrenderCards = () => {}; renderLearningPlan = () => {}; return { appStorage, state, parseBackup, importProgress, exportProgress, textbookCorrect, resumeCardQuiz, normalizeSavedQuizSession, lessonById, textbookProgressFor, learningLessonStatus, learningModuleForLesson, learningModuleSteps, learningLevelNext, favoriteLessonStatus, startLearningCheck, selectLearningLevel, learningCheckEntry, learningCheckCardMarkup, handlers: DELEGATED_HANDLERS };"
+const storageFactory = new Function("window", "document", "URL", "Blob", "setTimeout", "requestAnimationFrame", "CSS", "Date",
+  jsCode + "\n" + backupCode + "\nrenderCards = () => {}; renderLearningPlan = () => {}; return { appStorage, state, saveTextbookProgress, readTextbookProgress, textbookDrafts, normalizeTextbookProgress, parseBackup, importProgress, exportProgress, textbookCorrect, resumeCardQuiz, normalizeSavedQuizSession, lessonById, textbookProgressFor, learningLessonStatus, learningModuleForLesson, learningModuleSteps, learningLevelNext, favoriteLessonStatus, startLearningCheck, selectLearningLevel, learningCheckEntry, learningCheckCardMarkup, saveLearningCheckResult, handlers: DELEGATED_HANDLERS };"
 );
 
-function storageFixture(initial = {}, failProbe = false) {
+function storageFixture(initial = {}, failProbe = false, clock = Date) {
   const data = new Map(Object.entries(initial));
   const controls = { failSet: () => false, failRemove: () => false, reloads: 0, confirms: 0, alerts: [], blob: null, clicks: 0, notice: { hidden: true } };
   const local = {
@@ -2756,6 +2756,8 @@ function storageFixture(initial = {}, failProbe = false) {
     get length() { return data.size; }
   };
   const win = {
+    navigator: { locks: { request: async (_name, write) => write() } },
+    crypto: require("node:crypto").webcrypto,
     localStorage: local,
     confirm() { controls.confirms += 1; return true; },
     alert(message) { controls.alerts.push(message); },
@@ -2763,15 +2765,16 @@ function storageFixture(initial = {}, failProbe = false) {
   };
   const doc = {
     querySelector(selector) {
+      if (selector === "#textbookSyncNotice") return null;
       if (selector === "#storageNotice") return controls.notice;
       if (selector === "#storageExportButton") return { addEventListener() {} };
       throw new Error(`Unexpected selector in storage fixture: ${selector}`);
     },
-    createElement() { return { click() { controls.clicks += 1; }, remove() {} }; },
+    createElement() { return { click() { controls.clicks += 1; controls.download = this.download; }, remove() {} }; },
     body: { appendChild() {} }
   };
   const urls = { createObjectURL(blob) { controls.blob = blob; return "blob:test"; }, revokeObjectURL() {} };
-  const api = storageFactory(win, doc, urls, Blob, () => {}, () => {}, { escape: String });
+  const api = storageFactory(win, doc, urls, Blob, () => {}, () => {}, { escape: String }, clock);
   return { api, data, controls };
 }
 
@@ -2805,6 +2808,42 @@ function triggerLearningAction(api, type, attribute, target = {}) {
 }
 
 const STORAGE_CASES = [
+  ["level result and export filename use local dates after midnight", async () => {
+    for (const month of ["01", "07"]) {
+      const day = `2026-${month}-12`;
+      class LocalMidnight extends Date {
+        constructor(...args) { super(...(args.length ? args : [`${day}T00:30:00`])); }
+      }
+      const { api, controls } = storageFixture({}, false, LocalMidnight);
+      api.saveLearningCheckResult("a1", 100);
+      await api.exportProgress();
+      assert.deepEqual([api.state.learningChecks.a1.passedAt, controls.download], [day, `spanish-grammar-progress-${day}.json`]);
+    }
+  }],
+  ["textbook metadata is normalized without changing legacy progress", () => {
+    const { api } = storageFixture();
+    assert.deepEqual(api.normalizeTextbookProgress({ version: 1, lessons: {} }), { version: 2, lessons: {} });
+    assert.deepEqual(api.normalizeTextbookProgress({ version: 2, lessons: {}, sync: { epoch: 5, resets: {1:"ok", 126:"bad", 2:[] } } }).sync, { epoch:"", resets:{1:"ok"} });
+  }],
+  ["malformed imported drafts cannot become writable operations", () => {
+    const { api } = storageFixture({ "msg:textbookDraft:bad": JSON.stringify({lessonId:"__proto__",key:"x",after:["unsafe"]}) });
+    assert.deepEqual(api.textbookDrafts(), []);
+  }],
+  ["textbook field and checked result commit together, with attempts retained", async () => {
+    const { api, data } = storageFixture();
+    api.state.textbookProgress.lessons[1] = {answers:{"1.2:0":"señora"},checked:{"1.2:0":{correct:true}},attempts:{"1.2:0":1}};
+    await api.saveTextbookProgress();
+    const first = api.readTextbookProgress();
+    assert.equal(first.lessons[1].checked["1.2:0"].correct, true);
+    api.state.textbookProgress.lessons[1].answers["1.2:0"] = "edit";
+    delete api.state.textbookProgress.lessons[1].checked["1.2:0"];
+    await api.saveTextbookProgress();
+    const saved = JSON.parse(data.get("msg:textbookProgress")).lessons[1];
+    assert.equal(saved.answers["1.2:0"], "edit");
+    assert.equal(saved.checked["1.2:0"], undefined);
+    assert.equal(saved.attempts["1.2:0"], 1);
+    assert.deepEqual(api.textbookDrafts(), []);
+  }],
   ["paused level check restores identical questions and typed answers after reload", () => {
     const { api, data } = storageFixture();
     api.startLearningCheck("a1");
@@ -2868,12 +2907,12 @@ const STORAGE_CASES = [
     assert.equal(reloaded.state.learningCheckSessions?.a1.answers[0], "keep draft");
     assert.equal(reloaded.state.learningChecks.a1, undefined);
   }],
-  ["malformed saved check references are discarded without remapping answers", () => {
+  ["malformed saved check references are discarded without remapping answers", async () => {
     const sessions = { a1: { level: "a1", items: [{ lessonId: 999, exerciseId: "missing", index: 0 }], answers: { 0: "misassigned" } } };
     const { api, controls } = storageFixture({ "msg:learningCheckSessions": JSON.stringify(sessions) });
     assert.deepEqual(api.state.learningCheckSessions, {});
     assert.doesNotMatch(String(api.learningCheckCardMarkup({ id: "a1", label: "A1" })), /data-check-resume/);
-    api.exportProgress();
+    await api.exportProgress();
     return controls.blob.text().then(text => {
       assert.deepEqual(JSON.parse(JSON.parse(text).data["msg:learningCheckSessions"]), {});
       api.parseBackup(text);
@@ -2885,7 +2924,7 @@ const STORAGE_CASES = [
     api.startLearningCheck("a1");
     triggerLearningAction(api, "input", "data-check-answer", { dataset: { checkAnswer: "0" }, value: "copia sí" });
     const questions = structuredClone(api.state.learningCheck.items);
-    api.exportProgress();
+    await api.exportProgress();
     const text = await controls.blob.text();
     const target = storageFixture();
     await target.api.importProgress({ text: async () => text });
@@ -3023,7 +3062,7 @@ const STORAGE_CASES = [
   }],
   ["recovered progress export can be imported without losing other data", async () => {
     const { api, data, controls } = storageFixture({ "msg:textbookProgress": '{"version":2,"lessons":null}', "msg:cards": '["ser"]', "msg:custom": "keep" });
-    api.exportProgress();
+    await api.exportProgress();
     const text = await controls.blob.text();
     const backup = JSON.parse(text);
     assert.deepEqual(JSON.parse(backup.data["msg:textbookProgress"]), { version: 2, lessons: {} });
@@ -3039,7 +3078,7 @@ const STORAGE_CASES = [
   }],
   ["export retains valid lessons beside damaged lesson entries", async () => {
     const { api, controls } = storageFixture({ "msg:textbookProgress": '{"version":1,"lessons":{"1":{"answers":{"a:0":"sí"}},"2":null,"3":[]}}' });
-    api.exportProgress();
+    await api.exportProgress();
     const backup = JSON.parse(await controls.blob.text());
     const progress = JSON.parse(backup.data["msg:textbookProgress"]);
     assert.deepEqual(Object.keys(progress.lessons), ["1"]);
@@ -3048,7 +3087,7 @@ const STORAGE_CASES = [
   }],
   ["export repairs invalid JSON in known data and preserves unknown keys", async () => {
     const { api, controls } = storageFixture({ "msg:cards": "{broken", "msg:custom": "{keep untouched" });
-    api.exportProgress();
+    await api.exportProgress();
     const backup = JSON.parse(await controls.blob.text());
     assert.deepEqual(JSON.parse(backup.data["msg:cards"]), []);
     assert.equal(backup.data["msg:custom"], "{keep untouched");
@@ -3057,13 +3096,13 @@ const STORAGE_CASES = [
   }],
   ["empty exported progress is an importable backup", async () => {
     const { api, controls } = storageFixture();
-    api.exportProgress();
+    await api.exportProgress();
     api.parseBackup(await controls.blob.text());
   }],
   ["export round-trip preserves legacy favourites recovered from unreadable cards", async () => {
     const { api, data, controls } = storageFixture({ "msg:cards": "{broken", "msg:favorites": '["ser"]' });
     assert.deepEqual(api.state.cards, ["ser"]);
-    api.exportProgress();
+    await api.exportProgress();
     const text = await controls.blob.text();
     const target = storageFixture();
     await target.api.importProgress({ text: async () => text });
@@ -3076,28 +3115,28 @@ const STORAGE_CASES = [
   ["export uses fresh textbook progress from another tab", async () => {
     const { api, data, controls } = storageFixture({ "msg:textbookProgress": '{"version":2,"lessons":{}}' });
     data.set("msg:textbookProgress", '{"version":2,"lessons":{"1":{"answers":{"a:0":"sí"},"checked":{},"attempts":{}}}}');
-    api.exportProgress();
+    await api.exportProgress();
     const progress = JSON.parse(JSON.parse(await controls.blob.text()).data["msg:textbookProgress"]);
     assert.equal(progress.lessons["1"].answers["a:0"], "sí");
     assert.equal(controls.alerts.length, 0);
   }],
   ["equivalent valid data with reordered keys produces no recovery warning", async () => {
     const { api, controls } = storageFixture({ "msg:cardStats": '{"ser":{"correct":1,"attempts":1,"mistakes":0,"streak":1,"lastReviewed":null}}' });
-    api.exportProgress();
+    await api.exportProgress();
     api.parseBackup(await controls.blob.text());
     assert.equal(controls.alerts.length, 0);
   }],
   ["healthy export includes saves from another tab", async () => {
     const { api, data, controls } = storageFixture({ "msg:cards": '["ser"]' });
     data.set("msg:cards", '["ser","estar"]');
-    api.exportProgress();
+    await api.exportProgress();
     assert.equal(JSON.parse(await controls.blob.text()).data["msg:cards"], '["ser","estar"]');
   }],
   ["healthy export excludes keys deleted by another tab", async () => {
     const { api, data, controls } = storageFixture({ "msg:cards": '["ser"]' });
     data.delete("msg:cards");
     assert.equal(api.appStorage.get("msg:cards"), null);
-    api.exportProgress();
+    await api.exportProgress();
     assert.equal(Object.hasOwn(JSON.parse(await controls.blob.text()).data, "msg:cards"), false);
   }],
   ["startup write failure preserves readable saved progress", async () => {
@@ -3105,7 +3144,7 @@ const STORAGE_CASES = [
     assert.deepEqual(api.state.cards, ["ser"]);
     assert.equal(api.appStorage.persistent, false);
     assert.equal(controls.notice.hidden, false);
-    api.exportProgress();
+    await api.exportProgress();
     assert.equal(JSON.parse(await controls.blob.text()).data["msg:cards"], '["ser"]');
   }],
   ["null lessons does not prevent startup", () => {
@@ -3125,7 +3164,7 @@ const STORAGE_CASES = [
     assert.equal(api.appStorage.persistent, false);
     assert.equal(controls.notice.hidden, false);
     assert.equal(data.get("msg:cards"), '["ser"]');
-    api.exportProgress();
+    await api.exportProgress();
     assert.equal(controls.clicks, 1);
     assert.equal(JSON.parse(await controls.blob.text()).data["msg:cards"], '["ser","estar"]');
   }],
@@ -3194,7 +3233,7 @@ const STORAGE_CASES = [
     assert.equal(api.appStorage.get("msg:cards"), '["ser"]');
     assert.equal(api.appStorage.persistent, false);
     assert.equal(controls.reloads, 0);
-    api.exportProgress();
+    await api.exportProgress();
     const backup = JSON.parse(await controls.blob.text());
     assert.equal(backup.data["msg:cards"], '["ser"]');
     assert.equal(backup.data["msg:theme"], "dark");

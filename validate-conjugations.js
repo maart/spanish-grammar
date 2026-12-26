@@ -40,7 +40,7 @@ const sandbox = {
 // Execute the JS in the sandbox
 const fn = new Function(
   ...Object.keys(sandbox),
-  jsCode + "\nreturn { IRREGULARS, RAW_VERBS, BASE_VERBS, TENSES, TENSE_EXAMPLES, PEOPLE, HABER_FORMS, TRANSLATIONS, DISPLAY_INFINITIVES, COMMON_VERB_SUGGESTIONS, VERB_TENSE_GROUPS, verbType, stem, regularPresent, regularIndefinido, regularImperfecto, regularFuture, regularCondicional, regularSubjuntivoPresente, regularImperativoAfirmativo, participle, gerund, generatedPresent, generatedSubjuntivoPresente, irregularIndefinido, irregularFutureStem, thirdPersonStemChangeIndefinido, orthographicIndefinido, generatedParticiple, hasStemChange, stemChange, formsFor, verbInfo, regularPresentPattern, regularIndefinidoPattern, regularFuturePattern, regularCondicionalPattern, regularSubjuntivoPresentePattern, regularImperativoAfirmativoPattern, regularParticiplePattern, irregularIndefinidoStem, regularSubjuntivoImperfecto, regularSubjuntivoFuturo, compound, compoundPattern, isReflexive, baseVerb, tenseById, state, filteredVerbs, unifiedSearch, searchMatchFor, normalize, generateInfinitiveQuestions, generateConjugationQuestions, evaluateAnswer, cardAccuracy, isCardMastered, cardNeedsReview, cardsForFilter, studyCardCounts, validateData, normalizeTextbookAnswer, diagnoseVerbMistake, verbKeyForWord, acceptedConjugationForms, verbSynonyms, reflexivePair, verbLessonIds, scheduleFormReview, dueFormReviews, dayKey, addDays, staticChecksData: { TRANSLATIONS, TENSES, TENSE_EXAMPLES, TENSE_LESSONS, USEFUL_TABLES, TABLE_GROUPS, MOODS, LEARNING_MODULES, TEXTBOOK_LESSONS, BASE_VERBS, LEARNING_AFTER_B2 } };"
+  jsCode + "\nreturn { IRREGULARS, RAW_VERBS, BASE_VERBS, TENSES, TENSE_EXAMPLES, PEOPLE, HABER_FORMS, TRANSLATIONS, DISPLAY_INFINITIVES, COMMON_VERB_SUGGESTIONS, VERB_TENSE_GROUPS, verbType, stem, regularPresent, regularIndefinido, regularImperfecto, regularFuture, regularCondicional, regularSubjuntivoPresente, regularImperativoAfirmativo, participle, gerund, generatedPresent, generatedSubjuntivoPresente, irregularIndefinido, irregularFutureStem, thirdPersonStemChangeIndefinido, orthographicIndefinido, generatedParticiple, hasStemChange, stemChange, formsFor, verbInfo, regularPresentPattern, regularIndefinidoPattern, regularFuturePattern, regularCondicionalPattern, regularSubjuntivoPresentePattern, regularImperativoAfirmativoPattern, regularParticiplePattern, irregularIndefinidoStem, regularSubjuntivoImperfecto, regularSubjuntivoFuturo, compound, compoundPattern, isReflexive, baseVerb, tenseById, state, filteredVerbs, unifiedSearch, searchMatchFor, normalize, generateInfinitiveQuestions, generateConjugationQuestions, evaluateAnswer, cardAccuracy, isCardMastered, cardNeedsReview, cardsForFilter, studyCardCounts, validateData, normalizeTextbookAnswer, diagnoseVerbMistake, verbKeyForWord, acceptedConjugationForms, verbSynonyms, reflexivePair, verbLessonIds, scheduleFormReview, dueFormReviews, dueReviewQuestions, normalizeFormSchedule, formScheduleNote, dayKey, addDays, staticChecksData: { TRANSLATIONS, TENSES, TENSE_EXAMPLES, TENSE_LESSONS, USEFUL_TABLES, TABLE_GROUPS, MOODS, LEARNING_MODULES, TEXTBOOK_LESSONS, BASE_VERBS, LEARNING_AFTER_B2 } };"
 );
 const api = fn(...Object.values(sandbox));
 
@@ -62,7 +62,7 @@ const {
   generateInfinitiveQuestions, generateConjugationQuestions, evaluateAnswer, verbSynonyms, reflexivePair, verbLessonIds,
   cardAccuracy, isCardMastered, cardNeedsReview, cardsForFilter, studyCardCounts,
   validateData, normalizeTextbookAnswer, diagnoseVerbMistake,
-  scheduleFormReview, dueFormReviews, dayKey, addDays,
+  scheduleFormReview, dueFormReviews, dueReviewQuestions, normalizeFormSchedule, formScheduleNote, dayKey, addDays,
 } = api;
 
 // ─── Reference data: known correct conjugations ─────────────────────────────
@@ -1372,7 +1372,7 @@ const QUIZ_CASES = [
     label: "schedule: correct twice in one day promotes once, mistake resets to box 1 for tomorrow",
     actual: () => {
       const saved = { schedule: state.formSchedule, cards: state.cards };
-      state.formSchedule = {};
+      state.formSchedule = { "tener|presente": { box: 1, due: addDays(dayKey(), -1) } };
       state.cards = ["tener"];
       const question = { type: "conjugation", verb: "tener", tense: "presente", person: 0 };
       const today = dayKey();
@@ -1385,9 +1385,69 @@ const QUIZ_CASES = [
       const afterMistake = state.formSchedule["tener|presente"];
       state.formSchedule = saved.schedule;
       state.cards = saved.cards;
-      return [afterCorrect.box, afterCorrect.due === addDays(today, 1), due, afterMistake.box, afterMistake.due === addDays(today, 1)].join(",");
+      return [afterCorrect.box, afterCorrect.due === addDays(today, 3), due, afterMistake.box, afterMistake.due === addDays(today, 1)].join(",");
     },
-    expected: "1,true,1,1,true",
+    expected: "2,true,1,1,true",
+  },
+  {
+    label: "person reviews: clean answers schedule one pair, errors are independent and coexist with legacy pairs",
+    actual: () => {
+      const saved = { schedule: state.formSchedule, cards: state.cards };
+      try {
+        state.cards = ["tener"];
+        state.formSchedule = {};
+        const q = (person) => ({ type: "conjugation", verb: "tener", tense: "indefinido", person });
+        for (let person = 0; person < 6; person++) scheduleFormReview(q(person), true);
+        const clean = Object.keys(state.formSchedule).length;
+        scheduleFormReview(q(4), false);
+        scheduleFormReview(q(1), false);
+        scheduleFormReview(q(4), false);
+        scheduleFormReview(q(0), true);
+        const keys = Object.keys(state.formSchedule).sort().join(" ");
+        const today = dayKey();
+        for (const entry of Object.values(state.formSchedule)) { entry.due = today; entry.reviewed = addDays(today, -1); }
+        state.formSchedule["tener|indefinido"] = { box: 2, due: addDays(today, -5) };
+        const questions = dueReviewQuestions();
+        const exact = questions.filter(q => q.person === 4)[0]?.answer;
+        const unique = new Set(questions.map(q => q.person)).size;
+        scheduleFormReview(q(0), true);
+        const untouched = state.formSchedule["tener|indefinido|4"].due === today;
+        scheduleFormReview(q(4), true);
+        scheduleFormReview(q(4), true);
+        const box = state.formSchedule["tener|indefinido|4"].box;
+        return [clean, keys, questions.length, unique, exact, untouched, box, state.formSchedule["tener|indefinido|1"].due === today].join(",");
+      } finally { state.formSchedule = saved.schedule; state.cards = saved.cards; }
+    },
+    expected: "1,tener|indefinido tener|indefinido|1 tener|indefinido|4,3,3,tuvisteis,true,2,true",
+  },
+  {
+    label: "schedule normalization: strict keys, valid persons and available forms, legacy dates unchanged",
+    actual: () => {
+      const entry = { box: 9, due: "2026-12-20", reviewed: "2026-12-19" };
+      const keys = ["tener|indefinido", "tener|indefinido|4", "tener|indefinido|6", "tener|indefinido|-1", "tener|indefinido|04", "tener|indefinido|x", "tener|indefinido|4|x", "tener|imperativo_afirmativo|0", "soler|futuro|1", "bad|presente|0"];
+      return JSON.stringify(normalizeFormSchedule(Object.fromEntries(keys.map(key => [key, entry]))));
+    },
+    expected: JSON.stringify({ "tener|indefinido": { box: 5, due: "2026-12-20", reviewed: "2026-12-19" }, "tener|indefinido|4": { box: 5, due: "2026-12-20", reviewed: "2026-12-19" } }),
+  },
+  {
+    label: "due queue: 20 limit, oldest first, no duplicates, unavailable and non-favorite forms excluded",
+    actual: () => {
+      const saved = { schedule: state.formSchedule, cards: state.cards };
+      try {
+        state.cards = ["tener"];
+        state.formSchedule = {};
+        for (const tense of ["presente", "indefinido", "imperfecto", "futuro"]) {
+          state.formSchedule[`tener|${tense}`] = { box: 1, due: dayKey() };
+          for (let person = 0; person < 6; person++) state.formSchedule[`tener|${tense}|${person}`] = { box: 1, due: dayKey() };
+        }
+        state.formSchedule["tener|futuro|5"].due = "2020-01-01";
+        state.formSchedule["tener|imperativo_afirmativo|0"] = { box: 1, due: "2019-01-01" };
+        state.formSchedule["hablar|presente|0"] = { box: 1, due: "2019-01-01" };
+        const qs = dueReviewQuestions();
+        return [dueFormReviews().length, qs.length, new Set(qs.map(q => `${q.verb}|${q.tense}|${q.person}`)).size, qs[0].tense, qs[0].person, formScheduleNote(dueFormReviews().length)].join(",");
+      } finally { state.formSchedule = saved.schedule; state.cards = saved.cards; }
+    },
+    expected: "24,20,20,futuro,5,Ещё 4 — в следующем подходе.",
   },
   {
     label: "quiz accepts -se subjunctive and the second participle",
@@ -3142,6 +3202,23 @@ const STORAGE_CASES = [
       api.parseBackup(text);
       assert.equal(controls.alerts.length, 1);
     });
+  }],
+  ["old and person-specific schedules survive startup, export, import and restart without expansion", async () => {
+    for (const schedule of [
+      { "tener|indefinido": { box: 3, due: "2026-12-28", reviewed: "2026-12-21" } },
+      { "tener|indefinido": { box: 3, due: "2026-12-28", reviewed: "2026-12-21" }, "tener|indefinido|4": { box: 1, due: "2026-12-27", reviewed: "2026-12-26" } }
+    ]) {
+      const initial = { "msg:cards": '["tener"]', "msg:formSchedule": JSON.stringify(schedule) };
+      const source = storageFixture(initial);
+      assert.deepEqual(source.api.state.formSchedule, schedule);
+      await source.api.exportProgress();
+      const backup = JSON.parse(await source.controls.blob.text());
+      assert.deepEqual(JSON.parse(backup.data["msg:formSchedule"]), schedule);
+      const target = storageFixture();
+      await target.api.importProgress(backupFile(backup.data));
+      assert.deepEqual(JSON.parse(target.data.get("msg:formSchedule")), schedule);
+      assert.deepEqual(storageFixture(Object.fromEntries(target.data)).api.state.formSchedule, schedule);
+    }
   }],
   ["saved level check survives backup export and import", async () => {
     const { api, controls } = storageFixture();

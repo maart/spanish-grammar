@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // UI journeys in real Chrome, using only a disposable file:// profile.
 import assert from 'node:assert/strict';
-import { mkdir, readFile, readdir, rm } from 'node:fs/promises';
+import { mkdir, readFile, readdir, rm, writeFile } from 'node:fs/promises';
 import { resolve, join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { launchChrome, stopChrome, open, evaluate, cdp, wait, reload, clearStorage, profile } from './chrome.mjs';
@@ -156,6 +156,46 @@ try {
   await wait(tab, `Boolean(document.querySelector('[data-quiz-verb="tener"]'))`);
   console.log('PASS form search → favorite → reload');
 
+  // Deterministic questions, but real answer handlers, pause, reload and due-preset UI.
+  await evaluate(tab, `beginCardQuiz([4, 0, 1, 4].map(person => generateConjugationQuestions(['tener'], ['indefinido'], [person], 1)[0]))`);
+  for (const answer of ['incorrecto', 'tuve', 'incorrecto', 'incorrecto']) {
+    await input(tab, '#quizAnswerInput', answer);
+    await click(tab, '#checkAnswer');
+    await click(tab, '#nextQuestion');
+  }
+  await click(tab, '#backToCards');
+  const personSchedule = await evaluate(tab, 'state.formSchedule');
+  assert.deepEqual(Object.keys(personSchedule).sort(), ['tener|indefinido|1', 'tener|indefinido|4']);
+  assert.equal(await evaluate(tab, `state.formSchedule['tener|indefinido|4'].due === addDays(dayKey(), 1)`), true);
+  // Bring the two independent mistakes due, retaining the actual localStorage/reload path.
+  await evaluate(tab, `for (const entry of Object.values(state.formSchedule)) { entry.due = dayKey(); entry.reviewed = addDays(dayKey(), -1); } persist('formSchedule'); renderCards()`);
+  await reload(tab); await view(tab, 'cards');
+  assert.match(await evaluate(tab, `document.querySelector('[data-preset="due"]').textContent`), /2 вопроса/);
+  assert.match(await evaluate(tab, `document.querySelector('.cards-schedule-note').textContent`), /тем же лицом/);
+  await click(tab, '[data-preset="due"]');
+  assert.deepEqual(await evaluate(tab, 'state.cardQuiz.map(q => q.person).sort()'), [1, 4]);
+  await input(tab, '#quizAnswerInput', 'черновик');
+  const exactQuestion = await evaluate(tab, 'state.cardQuiz[state.cardQuizIndex]');
+  await click(tab, '[data-pause]');
+  await reload(tab); await view(tab, 'cards');
+  await click(tab, '[data-resume-quiz]');
+  assert.deepEqual(await evaluate(tab, 'state.cardQuiz[state.cardQuizIndex]'), exactQuestion);
+  assert.equal(await evaluate(tab, `document.querySelector('#quizAnswerInput').value`), 'черновик');
+  await input(tab, '#quizAnswerInput', exactQuestion.answer);
+  await click(tab, '#checkAnswer');
+  await click(tab, '#nextQuestion');
+  const otherQuestion = await evaluate(tab, 'state.cardQuiz[state.cardQuizIndex]');
+  assert.notEqual(otherQuestion.person, exactQuestion.person);
+  await input(tab, '#quizAnswerInput', otherQuestion.answer);
+  await click(tab, '#checkAnswer');
+  await click(tab, '#nextQuestion');
+  await click(tab, '#backToCards');
+  assert.equal(await evaluate(tab, 'dueFormReviews().length'), 0);
+  // Coexisting legacy entry must also survive the real export/import below.
+  await evaluate(tab, `state.formSchedule['tener|indefinido'] = {box:3, due:addDays(dayKey(), 7)}; persist('formSchedule'); renderCards()`);
+  const mixedSchedule = await evaluate(tab, 'state.formSchedule');
+  console.log('PASS exact-person reviews: repeated errores + correct yo, two due forms, pause/reload/resume and independent completion');
+
   await lesson(tab);
   await input(tab, '[data-textbook-answer="1.2:0"]', 'incorrecto');
   await click(tab, '[data-textbook-check="1.2"]');
@@ -222,8 +262,11 @@ try {
   await click(tab, '#themeToggle');
   console.log('PASS theme: both directions + persistence');
 
+  const exportedSchedule = await evaluate(tab, 'state.formSchedule');
+  for (const key of Object.keys(mixedSchedule)) assert.ok(exportedSchedule[key]);
   const { path, backup } = await download(tab);
   assert.deepEqual(JSON.parse(backup.data['msg:cards']), ['tener']);
+  assert.deepEqual(JSON.parse(backup.data['msg:formSchedule']), exportedSchedule);
   assert.equal(JSON.parse(backup.data['msg:textbookProgress']).lessons[1].answers['1.2:0'], 'señora');
   assert.deepEqual(JSON.parse(backup.data['msg:quizSession']), quizSaved);
   assert.ok(JSON.parse(backup.data['msg:learningCheckSessions']).a1);
@@ -246,7 +289,14 @@ try {
   assert.deepEqual(await levelSnapshot(tab), levelSaved);
   await click(tab, '[data-check-exit]');
   assert.equal(await evaluate(tab, `document.documentElement.style.colorScheme`), theme);
-  console.log('PASS UI export/download → empty storage → file-input import → restored journeys');
+  assert.deepEqual(await evaluate(tab, 'state.formSchedule'), exportedSchedule);
+  const legacySchedule = { 'tener|indefinido': {box:3, due:'2020-01-01', reviewed:'2019-12-25'} };
+  const oldPath = join(profile, 'legacy-backup.json');
+  await writeFile(oldPath, JSON.stringify({format:'spanish-grammar-backup', version:1, data:{...backup.data, 'msg:formSchedule':JSON.stringify(legacySchedule)}}));
+  await importFile(tab, oldPath);
+  assert.deepEqual(await evaluate(tab, 'state.formSchedule'), legacySchedule);
+  assert.equal(await evaluate(tab, 'dueReviewQuestions().length'), 1);
+  console.log('PASS UI export/download → empty storage → file-input import: mixed and legacy schedules preserved');
 
   await cdp('Network.enable', {}, tab.sessionId);
   await cdp('Network.setCacheDisabled', { cacheDisabled: true }, tab.sessionId);

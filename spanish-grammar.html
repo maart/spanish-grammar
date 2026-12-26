@@ -4465,7 +4465,7 @@ select {
       </aside>
       <section id="content" class="content"></section>
       <footer class="app-footer">
-        <span>Версия MVP 2.10 · обновлено: 26.12.2026 12:44 CET</span>
+        <span>Версия MVP 2.11 · обновлено: 26.12.2026 12:56 CET</span>
         <a href="mailto:m.g.manoli@gmail.com">Написать автору</a>
         <span class="footer-backup">
           <button class="small-button" id="exportProgressButton" type="button" title="Скачать JSON-файл с избранным, статистикой, прогрессом учебника и плана">Сохранить прогресс</button>
@@ -10690,17 +10690,18 @@ function isDayKey(value) {
   return typeof value === "string" && /^\d{4}-\d{2}-\d{2}$/.test(value) && !Number.isNaN(Date.parse(value));
 }
 
-// Повторение по расписанию в квизе спряжений: пара «глагол — время» после верного ответа переходит в следующую
-// коробку и возвращается через столько дней, после ошибки — в первую коробку и назавтра.
+// Ошибочная форма повторяется по лицу; старые пары «глагол — время» сохраняют своё расписание.
 const FORM_REVIEW_INTERVALS = [1, 3, 7, 14, 30];
 
-// Расписание (msg:formSchedule): «глагол|время» → { box: 1–5, due, reviewed } (дни YYYY-MM-DD); неизвестные глаголы,
-// времена и даты отбрасываются, коробка ограничивается 1–5.
+// msg:formSchedule: «глагол|время|лицо» (0–5) или старая пара «глагол|время» → { box, due, reviewed }.
+// Старые пары не разворачиваются в шесть форм; сроки сохраняются.
 function normalizeFormSchedule(value) {
   if (!isPlainObject(value)) return {};
   return Object.fromEntries(Object.entries(value).flatMap(([key, entry]) => {
-    const [verb, tense] = key.split("|");
-    if (!BASE_VERBS.includes(verb) || !TENSES.some((item) => item.id === tense) || !isPlainObject(entry) || !isDayKey(entry.due)) return [];
+    const parts = key.split("|");
+    const [verb, tense, person] = parts;
+    if (![2, 3].includes(parts.length) || !BASE_VERBS.includes(verb) || !TENSES.some((item) => item.id === tense) || !isPlainObject(entry) || !isDayKey(entry.due)) return [];
+    if (parts.length === 3 && (!/^[0-5]$/.test(person) || !quizFormsFor(verb, tense)?.[Number(person)] || quizFormsFor(verb, tense)[Number(person)] === "-")) return [];
     const box = Math.min(FORM_REVIEW_INTERVALS.length, Math.max(1, Math.round(storedNumber(entry.box, 1))));
     return [[key, { box, due: entry.due, ...(isDayKey(entry.reviewed) ? { reviewed: entry.reviewed } : {}) }]];
   }));
@@ -10926,7 +10927,7 @@ const state = {
     ? appStorage.get("msg:cardsFilter")
     : "all",
   cardStats: normalizeCardStats(readStoredJSON("msg:cardStats", {})),
-  formSchedule: normalizeFormSchedule(readStoredJSON("msg:formSchedule", {})),
+  formSchedule: {}, // Нормализуется после инициализации движка форм (раздел 9).
   savedQuizSession: readStoredJSON("msg:quizSession", null),
   cardUndo: null,
   cardQuiz: [],
@@ -14411,6 +14412,9 @@ function buildFormsFor(verb) {
 
   return forms;
 }
+
+// Проверка доступности лица требует уже инициализированного движка форм.
+state.formSchedule = normalizeFormSchedule(readStoredJSON("msg:formSchedule", {}));
 
 const VERB_INFO_CACHE = new Map();
 
@@ -19023,7 +19027,7 @@ function cardsDashboardSection() {
         <div><strong>Не проверено</strong><span>Ответов пока не было.</span></div>
         <div><strong>С ошибками</strong><span>Есть ошибки, и глагол ещё не освоен.</span></div>
         <div><strong>Освоено</strong><span>Минимум 3 ответа, точность от 80% и серия от 2.</span></div>
-        <div><strong>На сегодня</strong><span>Время глагола из проверки спряжений после верного ответа возвращается через ${FORM_REVIEW_INTERVALS.slice(0, -1).join(", ")} и ${FORM_REVIEW_INTERVALS.at(-1)} дней, после ошибки — на следующий день.</span></div>
+        <div><strong>На сегодня</strong><span>Ошибочная форма с тем же лицом после верного повторения возвращается через ${FORM_REVIEW_INTERVALS.slice(0, -1).join(", ")} и ${FORM_REVIEW_INTERVALS.at(-1)} дней, после ошибки — на следующий день. Старые записи «глагол + время» сохраняют сроки и спрашивают случайное доступное лицо; верный ответ продвигает только старую пару и это лицо, не другие ошибки.</span></div>
       </div>
     </details>` : `<p class="muted">Глаголы, выбранные для повторения. Результаты сохраняются только на этом устройстве.</p>`}
     ${state.cardUndo && !state.cards.includes(state.cardUndo.verb) ? `<div class="cards-undo" role="status">
@@ -19531,46 +19535,61 @@ function recordCardAttempt(question, result) {
   if (question.type === "conjugation") scheduleFormReview(question, correct);
 }
 
-// ── Повторение по расписанию: пары «глагол — время» из квиза спряжений (FORM_REVIEW_INTERVALS, раздел 6) ──
-// Квиз спрашивает несколько лиц одного времени, поэтому за день пара продвигается не больше одного раза;
-// ошибка возвращает её в первую коробку в любой момент.
+// ── Повторение ошибочных форм и прежних пар (FORM_REVIEW_INTERVALS, раздел 6) ──
+// Каждая запись продвигается не больше раза за день; ошибка всегда возвращает её в первую коробку.
 const DUE_REVIEW_LIMIT = 20;
 
 function scheduleFormReview(question, correct) {
-  const key = `${question.verb}|${question.tense}`;
+  const pair = `${question.verb}|${question.tense}`;
+  const key = `${pair}|${question.person}`;
+  if (!Object.hasOwn(normalizeFormSchedule({ [key]: { due: dayKey() } }), key)) return;
   const today = dayKey();
-  const entry = state.formSchedule[key];
-  if (correct && entry?.reviewed === today) return;
-  const box = correct ? Math.min((entry?.box || 0) + 1, FORM_REVIEW_INTERVALS.length) : 1;
-  state.formSchedule[key] = { box, due: addDays(today, correct ? FORM_REVIEW_INTERVALS[box - 1] : 1), reviewed: today };
+  for (const reviewKey of [pair, key]) {
+    const entry = state.formSchedule[reviewKey];
+    // До первой ошибки достаточно одной общей записи, а не шести отдельных повторов.
+    if (!entry && reviewKey === pair && (!correct || PEOPLE.some((_, i) => state.formSchedule[`${pair}|${i}`]))) continue;
+    if (!entry && reviewKey === key && correct) continue;
+    if (correct && entry?.reviewed === today) continue;
+    const box = correct ? Math.min((entry?.box || 0) + 1, FORM_REVIEW_INTERVALS.length) : 1;
+    state.formSchedule[reviewKey] = { box, due: addDays(today, correct ? FORM_REVIEW_INTERVALS[box - 1] : 1), reviewed: today };
+  }
   persist("formSchedule");
 }
 
-// Пары глаголов из избранного по сроку: сначала самые просроченные, при равном сроке — из младших коробок.
+// Только доступные формы избранных глаголов: сначала самые просроченные, затем младшие коробки.
 function scheduledFormReviews() {
   return Object.entries(state.formSchedule)
     .map(([key, entry]) => {
-      const [verb, tense] = key.split("|");
-      return { verb, tense, ...entry };
+      const [verb, tense, person] = key.split("|");
+      const persons = person === undefined ? PEOPLE.map((_, index) => index) : [Number(person)];
+      return { verb, tense, person, persons: persons.filter(index => {
+        const form = quizFormsFor(verb, tense)?.[index];
+        return form && form !== "-";
+      }), ...entry };
     })
-    .filter((item) => state.cards.includes(item.verb) && getAllTenseIds().includes(item.tense))
+    .filter((item) => state.cards.includes(item.verb) && getAllTenseIds().includes(item.tense) && item.persons.length)
     .sort((a, b) => a.due.localeCompare(b.due) || a.box - b.box);
 }
 
 function dueFormReviews() {
   const today = dayKey();
-  return scheduledFormReviews().filter((item) => item.due <= today);
+  const due = scheduledFormReviews().filter((item) => item.due <= today);
+  const exact = new Set(due.filter(item => item.person !== undefined).map(item => `${item.verb}|${item.tense}|${item.person}`));
+  // Старая пара получает случайное лицо, не занятое точным повтором; если заняты все, отдельный вопрос не нужен.
+  return due.map(item => item.person === undefined
+    ? { ...item, persons: item.persons.filter(person => !exact.has(`${item.verb}|${item.tense}|${person}`)) }
+    : item).filter(item => item.persons.length);
 }
 
-// Один вопрос на пару (случайное лицо), не больше DUE_REVIEW_LIMIT за подход.
+// Не больше DUE_REVIEW_LIMIT уникальных вопросов, в порядке сроков.
 function dueReviewQuestions() {
-  const persons = PEOPLE.map((_, index) => index);
-  return shuffle(dueFormReviews().slice(0, DUE_REVIEW_LIMIT).flatMap((item) => generateConjugationQuestions([item.verb], [item.tense], persons, 1)));
+  return dueFormReviews().slice(0, DUE_REVIEW_LIMIT).flatMap(item =>
+    generateConjugationQuestions([item.verb], [item.tense], item.persons, 1));
 }
 
 function formScheduleNote(dueCount) {
   if (dueCount > DUE_REVIEW_LIMIT) return `Ещё ${dueCount - DUE_REVIEW_LIMIT} — в следующем подходе.`;
-  if (dueCount > 0) return "";
+  if (dueCount > 0) return "Ошибочные формы повторяются с тем же лицом; старые записи — со случайным доступным лицом.";
   const next = scheduledFormReviews()[0];
   if (!next) return "";
   const days = daysBetween(dayKey(), next.due);

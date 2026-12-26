@@ -69,15 +69,12 @@ async function snapshotRegressions(a, b) {
   for (let round = 0; round < 300; round++) {
     await Promise.all([a, b].map((tab, index) => evaluate(tab, `(async () => { textbookLessonState(1).answers['1.2:${index}'] = '${round}'; await saveTextbookProgress(); })()`)));
     // Check the committed data immediately, before waiting for cross-process storage events.
-    const committed = await evaluate(a, `(async () => {
-      const db = await openTextbookSnapshotDatabase();
-      try { return await textbookSnapshotTransaction(db); } finally { db.close(); }
-    })()`);
+    const committed = await committedProgress(a);
     assert.deepEqual(committed.lessons[1].answers, {'1.2:0': String(round), '1.2:1': String(round)}, `IndexedDB round ${round}`);
     for (const tab of [a, b]) {
       // localStorage is an asynchronous projection in the other renderer. No writes are retried.
-      await wait(tab, `localStorage.getItem('msg:textbookProgress') === ${JSON.stringify(JSON.stringify(committed))} && !textbookDrafts().length`);
-      const saved = await progress(tab);
+      const saved = await progress(tab, committed);
+      await wait(tab, '!textbookDrafts().length');
       assert.equal(saved.lessons[1]?.answers['1.2:0'], String(round), `left field, round ${round}`);
       assert.equal(saved.lessons[1]?.answers['1.2:1'], String(round), `right field, round ${round}`);
       assert.equal((await drafts(tab)).length, 0, `no lost write disguised as a draft, round ${round}`);
@@ -211,7 +208,19 @@ async function settle(tab) { await evaluate(tab, `typeof textbookWriteQueue === 
 async function backup(tab) {
   return evaluate(tab, `(async () => { URL.createObjectURL = blob => { window.__testBackupBlob = blob; return 'blob:test'; }; HTMLAnchorElement.prototype.click = () => {}; await exportProgress(); return JSON.parse(await window.__testBackupBlob.text()); })()`);
 }
-async function progress(tab) { await settle(tab); return evaluate(tab, 'readTextbookProgress()'); }
+async function committedProgress(tab) {
+  return evaluate(tab, `(async () => {
+    const db = await openTextbookSnapshotDatabase();
+    try { return await textbookSnapshotTransaction(db); } finally { db.close(); }
+  })()`);
+}
+async function progress(tab, committed) {
+  await settle(tab);
+  const snapshot = committed ?? await committedProgress(tab);
+  assert.ok(snapshot, 'missing IndexedDB snapshot');
+  await wait(tab, `localStorage.getItem('msg:textbookProgress') === ${JSON.stringify(JSON.stringify(snapshot))}`);
+  return evaluate(tab, 'readTextbookProgress()');
+}
 let html;
 const server = createServer((_req, res) => { res.setHeader('Content-Type', 'text/html; charset=utf-8'); res.end(html); });
 try {

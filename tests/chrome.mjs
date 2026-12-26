@@ -44,8 +44,15 @@ export async function stopChrome() {
   if (!chrome?.pid || chrome.exitCode !== null || chrome.signalCode !== null) return;
   const exited = new Promise(resolve => chrome.once('exit', resolve));
   const killTimer = setTimeout(() => chrome.kill('SIGKILL'), 5000);
-  chrome.kill('SIGTERM');
-  try { await exited; } finally { clearTimeout(killTimer); }
+  // Let Chrome flush its storage before restarting the same profile. SIGTERM can
+  // leave the disk cache several transactions behind on Linux.
+  try {
+    await cdp('Browser.close').catch(error => {
+      if (chrome.exitCode === null && chrome.signalCode === null) throw error;
+    });
+    await exited;
+    if (chrome.signalCode || chrome.exitCode !== 0) throw Error(`Chrome shutdown: ${chrome.signalCode ?? chrome.exitCode}`);
+  } finally { clearTimeout(killTimer); }
 }
 export function cdp(method, params = {}, sessionId) {
   return new Promise((resolve, reject) => {

@@ -68,8 +68,15 @@ async function snapshotRegressions(a, b) {
   await prepare(a, 1); await prepare(b, 1);
   for (let round = 0; round < 300; round++) {
     await Promise.all([a, b].map((tab, index) => evaluate(tab, `(async () => { textbookLessonState(1).answers['1.2:${index}'] = '${round}'; await saveTextbookProgress(); })()`)));
-    // No sleeps or retries: inspect both snapshots after the two commits finish.
+    // Check the committed data immediately, before waiting for cross-process storage events.
+    const committed = await evaluate(a, `(async () => {
+      const db = await openTextbookSnapshotDatabase();
+      try { return await textbookSnapshotTransaction(db); } finally { db.close(); }
+    })()`);
+    assert.deepEqual(committed.lessons[1].answers, {'1.2:0': String(round), '1.2:1': String(round)}, `IndexedDB round ${round}`);
     for (const tab of [a, b]) {
+      // localStorage is an asynchronous projection in the other renderer. No writes are retried.
+      await wait(tab, `localStorage.getItem('msg:textbookProgress') === ${JSON.stringify(JSON.stringify(committed))} && !textbookDrafts().length`);
       const saved = await progress(tab);
       assert.equal(saved.lessons[1]?.answers['1.2:0'], String(round), `left field, round ${round}`);
       assert.equal(saved.lessons[1]?.answers['1.2:1'], String(round), `right field, round ${round}`);
@@ -403,6 +410,8 @@ try {
     await cdp('Target.closeTarget', { targetId: restarted.targetId });
   }
 } finally {
-  await new Promise(resolve => server.close(resolve));
-  try { await stopChrome(); } finally { await rm(profile, { recursive: true, force: true }); }
+  try { await stopChrome(); } finally {
+    await new Promise(resolve => { server.close(resolve); server.closeAllConnections(); });
+    await rm(profile, { recursive: true, force: true, maxRetries: 3 });
+  }
 }

@@ -15,7 +15,14 @@ async function input(tab, selector, value) {
   await wait(tab, `Boolean(document.querySelector(${JSON.stringify(selector)}))`);
   await evaluate(tab, `(() => { const el = document.querySelector(${JSON.stringify(selector)}); el.focus(); el.value = ${JSON.stringify(value)}; el.dispatchEvent(new Event('input', { bubbles: true })); })()`);
 }
-async function view(tab, name) { await click(tab, `.tab[data-view="${name}"]`); }
+async function view(tab, name) {
+  const selector = `.tab[data-view="${name}"]`;
+  if (await evaluate(tab, `Boolean(document.querySelector(${JSON.stringify(selector)})?.getClientRects().length)`)) await click(tab, selector);
+  else {
+    await click(tab, '#tabMoreButton');
+    await click(tab, `[data-more-view="${name}"]`);
+  }
+}
 async function lesson(tab) {
   await view(tab, 'textbook');
   if (!await evaluate(tab, `Boolean(document.querySelector('[data-textbook-toggle="1.2"]'))`)) {
@@ -66,6 +73,78 @@ try {
   const tab = await open(pathToFileURL(resolve('spanish-grammar.html')).href);
   await cdp('Emulation.setDeviceMetricsOverride', { width: 1280, height: 900, deviceScaleFactor: 1, mobile: false }, tab.sessionId);
 
+  assert.match(await evaluate(tab, `document.querySelector('label[for="searchInput"]').textContent`), /шпаргалк.*урок/i);
+  // Local catalog filters must neither hide global matches nor be reset by them.
+  await view(tab, 'tables');
+  await input(tab, '#tableSearchInput', 'local-no-results');
+  await evaluate(tab, `(() => { const el = document.querySelector('[data-table-level]'); el.value = 'b2'; el.dispatchEvent(new Event('change', {bubbles:true})); })()`);
+  await view(tab, 'textbook');
+  await click(tab, '[data-textbook-level="a1"]');
+  await view(tab, 'verbs');
+  // Exact destinations and both return paths, also at phone width.
+  for (const width of [1280, 390]) {
+    await cdp('Emulation.setDeviceMetricsOverride', { width, height: 900, deviceScaleFactor: 1, mobile: false }, tab.sessionId);
+    for (const [query, selector, destination] of [
+      ['fui', '[data-verb-pick="ir"]', '.verb-card h2'],
+      ['por para', '[data-search-table]', '.table-card h2'],
+      ['125', '[data-search-lesson="125"]', '.textbook-lesson-heading h2'],
+    ]) {
+      for (const browserBack of [false, true]) {
+        await view(tab, 'verbs');
+        await input(tab, '#searchInput', query);
+        const result = '#verbSearchResults ' + selector;
+        await wait(tab, `Boolean(document.querySelector(${JSON.stringify(result)}))`);
+        await evaluate(tab, `document.querySelector(${JSON.stringify(result)}).scrollIntoView({block:'center', behavior:'instant'})`);
+        const scroll = await evaluate(tab, 'window.scrollY');
+        const title = await evaluate(tab, `document.querySelector(${JSON.stringify(result)}).textContent.trim()`);
+        await click(tab, result);
+        await wait(tab, `Boolean(document.querySelector(${JSON.stringify(destination)}))`);
+        if (query === 'por para') assert.equal(await evaluate(tab, `document.querySelector(${JSON.stringify(destination)}).textContent.trim()`), title, 'exact selected table opens');
+        if (query === '125') assert.match(await evaluate(tab, `document.querySelector(${JSON.stringify(destination)}).textContent`), /125/);
+        await wait(tab, `Boolean(document.querySelector('[data-search-return]'))`);
+        if (browserBack) await evaluate(tab, 'history.back()');
+        else await click(tab, '[data-search-return]');
+        await wait(tab, `document.querySelector('#searchInput')?.value === ${JSON.stringify(query)} && document.activeElement?.matches(${JSON.stringify(result)})`);
+        assert.ok(Math.abs((await evaluate(tab, 'window.scrollY')) - scroll) <= 2, 'return restores exact scroll');
+        assert.equal(await evaluate(tab, 'document.documentElement.scrollWidth <= innerWidth'), true, 'search fits viewport');
+      }
+    }
+    const savedScroll = await evaluate(tab, 'window.scrollY');
+    await view(tab, 'tables');
+    assert.equal(await evaluate(tab, `Boolean(document.querySelector('[data-search-return]'))`), false, 'ordinary navigation has no search return');
+    await evaluate(tab, 'history.back()');
+    await wait(tab, `location.hash === '#verbs' && Boolean(document.querySelector('#searchInput'))`);
+    assert.equal(await evaluate(tab, `document.querySelector('#searchInput').value`), '125', 'Back after switching tabs restores search');
+    await wait(tab, `document.activeElement?.matches('[data-search-lesson="125"]') && Math.abs(scrollY - ${savedScroll}) <= 2`);
+    await view(tab, 'verbs');
+    assert.equal(await evaluate(tab, `document.querySelector('#searchInput').value`), '', 'ordinary verbs navigation remains empty');
+    await input(tab, '#searchInput', 'zzzzzzzz');
+    assert.match(await evaluate(tab, `document.querySelector('#verbSearchStatus').textContent`), /ничего не найдено/);
+  }
+  await cdp('Emulation.setDeviceMetricsOverride', { width: 1280, height: 900, deviceScaleFactor: 1, mobile: false }, tab.sessionId);
+  await view(tab, 'verbs');
+  await input(tab, '#searchInput', 'tengo');
+  await click(tab, '#verbSearchResults [data-verb-pick="tener"]');
+  await wait(tab, `Boolean(document.querySelector('[data-search-return]'))`);
+  await input(tab, '#searchInput', '125');
+  assert.equal(await evaluate(tab, `Boolean(document.querySelector('[data-search-return]'))`), false, 'editing a card query clears the obsolete return');
+  await cdp('Input.dispatchKeyEvent', { type: 'keyDown', key: 'Enter', code: 'Enter', windowsVirtualKeyCode: 13 }, tab.sessionId);
+  await cdp('Input.dispatchKeyEvent', { type: 'keyUp', key: 'Enter', code: 'Enter', windowsVirtualKeyCode: 13 }, tab.sessionId);
+  await wait(tab, `location.hash === '#lesson-125' && Boolean(document.querySelector('[data-search-return]'))`);
+  await click(tab, '[data-search-return]');
+  await wait(tab, `document.activeElement?.matches('[data-search-lesson="125"]')`);
+  await input(tab, '#searchInput', 'fui');
+  await click(tab, '#verbSearchResults [data-verb-pick="ir"]');
+  await cdp('Input.dispatchKeyEvent', { type: 'keyDown', key: 'Escape', code: 'Escape', windowsVirtualKeyCode: 27 }, tab.sessionId);
+  await cdp('Input.dispatchKeyEvent', { type: 'keyUp', key: 'Escape', code: 'Escape', windowsVirtualKeyCode: 27 }, tab.sessionId);
+  await wait(tab, `document.querySelector('#searchInput')?.value === 'fui' && document.activeElement?.matches('[data-verb-pick="ir"]')`);
+  await view(tab, 'tables');
+  assert.equal(await evaluate(tab, `document.querySelector('#tableSearchInput').value`), 'local-no-results');
+  assert.equal(await evaluate(tab, `document.querySelector('[data-table-level]').value`), 'b2');
+  await view(tab, 'textbook');
+  assert.equal(await evaluate(tab, `document.querySelector('[data-textbook-level="a1"]').getAttribute('aria-pressed')`), 'true');
+  await view(tab, 'verbs');
+  console.log('PASS unified search: exact verb/table/lesson journeys + button/browser return, focus/scroll, 390px, no context leaks');
   await input(tab, '#searchInput', 'tengo');
   await wait(tab, `Boolean(document.querySelector('#verbSearchResults [data-verb-pick="tener"]'))`);
   assert.match(await evaluate(tab, `document.querySelector('#verbSearchResults').textContent`), /tengo/i);

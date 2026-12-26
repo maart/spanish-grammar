@@ -2735,7 +2735,7 @@ for (const [dataName, data] of Object.entries(staticData)) {
 const assert = require("node:assert/strict");
 const backupCode = fullScriptCode.slice(fullScriptCode.indexOf("const BACKUP_FORMAT ="), fullScriptCode.indexOf('$("#exportProgressButton").addEventListener'));
 const storageFactory = new Function("window", "document", "URL", "Blob", "setTimeout", "requestAnimationFrame", "CSS", "Date",
-  jsCode + "\n" + backupCode + "\nrenderCards = () => {}; renderLearningPlan = () => {}; return { appStorage, state, saveTextbookProgress, readTextbookProgress, textbookDrafts, normalizeTextbookProgress, parseBackup, importProgress, exportProgress, textbookCorrect, resumeCardQuiz, normalizeSavedQuizSession, lessonById, textbookProgressFor, learningLessonStatus, learningModuleForLesson, learningModuleSteps, learningLevelNext, favoriteLessonStatus, startLearningCheck, selectLearningLevel, learningCheckEntry, learningCheckCardMarkup, saveLearningCheckResult, handlers: DELEGATED_HANDLERS };"
+  jsCode + "\n" + backupCode + "\nrenderCards = () => {}; renderLearningPlan = () => {}; return { appStorage, state, saveTextbookProgress, readTextbookProgress, textbookDrafts, normalizeTextbookProgress, parseBackup, importProgress, exportProgress, textbookCorrect, resumeCardQuiz, normalizeSavedQuizSession, lessonById, textbookProgressFor, learningLessonStatus, learningModuleForLesson, learningModuleSteps, learningLevelNext, favoriteLessonStatus, startLearningCheck, selectLearningLevel, learningCheckEntry, learningCheckCardMarkup, learningCheckMarkup, learningLevelTabsMarkup, learningLevelBodyMarkup, learningModulesFor, learningCheckPool, saveLearningCheckResult, handlers: DELEGATED_HANDLERS };"
 );
 
 function storageFixture(initial = {}, failProbe = false, clock = Date) {
@@ -2959,6 +2959,97 @@ const STORAGE_CASES = [
     assert.equal(saved.checked["1.2:0"], undefined);
     assert.equal(saved.attempts["1.2:0"], 1);
     assert.deepEqual(api.textbookDrafts(), []);
+  }],
+  ["quick grammar check discloses threshold, actual coverage and separate self-assessment", () => {
+    const { api } = storageFixture();
+    for (const id of ["a1", "a2", "b1", "b2"]) {
+      const level = { id, label: id.toUpperCase() };
+      const card = String(api.learningCheckCardMarkup(level));
+      assert.ok(card.includes("Быстрая грамматическая проверка"), id);
+      assert.ok(card.includes("10 из 12") && card.includes("80%"), id);
+      assert.ok(card.includes("Речь и письмо") && card.includes("самопроверка в модулях"), id);
+      assert.ok(!/уровень подтверждён|из каждого модуля;/i.test(card), id);
+      for (const module of api.learningModulesFor(id).filter(module => api.learningCheckPool(module).length)) {
+        assert.ok(card.includes(module.title), `${id}: coverage includes ${module.id}`);
+      }
+      api.selectLearningLevel(id);
+      triggerLearningAction(api, "click", "data-check-start");
+      const active = api.learningCheckMarkup(level);
+      assert.ok(active.includes("Быстрая грамматическая проверка"), id);
+      assert.ok(active.includes("10 из 12") && active.includes("80%"), id);
+      assert.ok(active.includes("самопроверка в модулях"), id);
+      if (id === "b2") {
+        for (const markup of [card, active]) {
+          assert.ok(markup.includes("Сложные предложения") && markup.includes("29, 120, 90"));
+          assert.ok(markup.includes("Дискуссия") && markup.includes("Формальное письмо") && markup.includes("не входят"));
+        }
+      }
+    }
+  }],
+  ["A1–B2 quick checks have 12 unique eligible questions covering every question-bearing module", () => {
+    for (const id of ["a1", "a2", "b1", "b2"]) {
+      const { api, data } = storageFixture();
+      const modules = api.learningModulesFor(id).filter(module => api.learningCheckPool(module).length);
+      const key = entry => `${entry.lessonId}:${entry.exerciseId}:${entry.index}`;
+      const allowed = new Set(modules.flatMap(api.learningCheckPool).map(key));
+      for (let round = 0; round < 5; round++) {
+        api.selectLearningLevel(id);
+        api.startLearningCheck(id);
+        const items = structuredClone(api.state.learningCheck.items);
+        assert.equal(items.length, 12, id);
+        assert.equal(new Set(items.map(key)).size, 12, id);
+        assert.ok(items.every(entry => allowed.has(key(entry))), id);
+        assert.ok(modules.every(module => items.some(entry => module.lessons.includes(entry.lessonId))), id);
+        const reloaded = storageFixture(Object.fromEntries(data)).api;
+        triggerLearningAction(reloaded, "click", "data-check-start");
+        assert.deepEqual(reloaded.state.learningCheck.items, items, `${id}: restore`);
+      }
+    }
+  }],
+  ["9/12 fails and 10/12 passes without changing lessons or manual self-assessment", () => {
+    for (const correct of [9, 10]) {
+      const { api, data } = storageFixture();
+      const before = structuredClone(api.state.textbookProgress);
+      const manualBefore = structuredClone(api.state.learningProgress);
+      const storedBefore = data.get("msg:textbookProgress");
+      api.startLearningCheck("a1");
+      api.state.learningCheck.items.forEach((entry, index) => {
+        triggerLearningAction(api, "input", "data-check-answer", { dataset: { checkAnswer: String(index) }, value: index < correct ? [api.learningCheckEntry(entry).item.answer].flat()[0] : "incorrect test answer" });
+      });
+      triggerLearningAction(api, "click", "data-check-submit");
+      const percent = correct === 9 ? 75 : 83;
+      assert.equal(api.state.learningChecks.a1.last, percent);
+      assert.equal(Boolean(api.state.learningChecks.a1.passedAt), correct === 10);
+      const markup = api.learningCheckMarkup({ id: "a1", label: "A1" });
+      assert.ok(markup.includes(`${correct} из 12 · ${percent}%`));
+      assert.equal(markup.includes("грамматическая проверка пройдена"), correct === 10);
+      assert.ok(!/уровень.*подтверждён/i.test(markup));
+      assert.equal(markup.includes('data-go-learning-level="a2"'), correct === 10);
+      assert.deepEqual(api.state.textbookProgress, before);
+      assert.deepEqual(api.state.learningProgress, manualBefore);
+      assert.equal(data.get("msg:textbookProgress"), storedBefore);
+      assert.equal(data.has("msg:learningProgress"), false);
+      assert.equal(api.state.learningCheckSessions.a1, undefined);
+    }
+  }],
+  ["legacy grammar result retains best, last, passed date, tick and onward route after a failed retry", () => {
+    const record = { best: 100, last: 83, passedAt: "2026-12-20" };
+    const { api, data } = storageFixture({ "msg:learningLevelChecks": JSON.stringify({ a1: record }) });
+    api.selectLearningLevel("a1");
+    api.startLearningCheck("a1");
+    api.state.learningCheck.items.forEach((_entry, index) => { api.state.learningCheck.answers[index] = "incorrect test answer"; });
+    triggerLearningAction(api, "click", "data-check-submit");
+    const reloaded = storageFixture(Object.fromEntries(data)).api;
+    assert.deepEqual(reloaded.state.learningChecks.a1, { ...record, last: 0 });
+    const level = { id: "a1", label: "A1" };
+    const card = String(reloaded.learningCheckCardMarkup(level));
+    const body = reloaded.learningLevelBodyMarkup(level);
+    const tabs = reloaded.learningLevelTabsMarkup(level);
+    assert.ok(card.includes("100%") && card.includes("0%") && card.includes("20.12.2026"));
+    assert.ok(body.includes("Грамматическая проверка A1 пройдена") && body.includes('data-go-learning-level="a2"'));
+    assert.ok(tabs.includes('aria-label="A1: грамматическая проверка пройдена"') && tabs.includes("<small>✓</small>"));
+    assert.ok(!/уровень[^<]*подтвержд[её]н|: подтвержд[её]н итоговой проверкой/i.test(card + body + tabs));
+    assert.equal(reloaded.state.learningLevel, "a2");
   }],
   ["paused level check restores identical questions and typed answers after reload", () => {
     const { api, data } = storageFixture();

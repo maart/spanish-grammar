@@ -4461,7 +4461,7 @@ select {
       </aside>
       <section id="content" class="content"></section>
       <footer class="app-footer">
-        <span>Версия MVP 2.08 · обновлено: 26.12.2026 00:27 CET</span>
+        <span>Версия MVP 2.09 · обновлено: 26.12.2026 11:18 CET</span>
         <a href="mailto:m.g.manoli@gmail.com">Написать автору</a>
         <span class="footer-backup">
           <button class="small-button" id="exportProgressButton" type="button" title="Скачать JSON-файл с избранным, статистикой, прогрессом учебника и плана">Сохранить прогресс</button>
@@ -17401,7 +17401,7 @@ function learningStatusFor(key) {
   return stored === true || stored === "done" ? "done" : "todo";
 }
 
-// Итоговая проверка уровня: случайные пункты из упражнений его уроков, минимум по одному из каждого модуля.
+// Быстрая грамматическая проверка: случайные пункты уроков, минимум по одному из каждого модуля с заданиями.
 // Ответы не записываются в уроки. Черновики — msg:learningCheckSessions, результаты — msg:learningLevelChecks.
 const LEARNING_CHECK_SIZE = 12;
 const LEARNING_CHECK_PASS_SHARE = 0.8;
@@ -17442,7 +17442,7 @@ function normalizeLearningCheckSessions(value) {
 
 state.learningCheckSessions = normalizeLearningCheckSessions(state.learningCheckSessions);
 
-// Повторную незавершённую проверку подтверждённого уровня тоже можно продолжить.
+// Повторную незавершённую грамматическую проверку тоже можно продолжить.
 if (state.learningChecks[state.learningLevel]?.passedAt && !state.learningCheckSessions[state.learningLevel]) {
   const levelIds = LEARNING_LEVELS.map((level) => level.id);
   state.learningLevel = levelIds.slice(levelIds.indexOf(state.learningLevel) + 1).find((id) => !state.learningChecks[id]?.passedAt) || "after";
@@ -17514,18 +17514,26 @@ function storedDateText(value) {
   return Number.isNaN(date.getTime()) ? "" : date.toLocaleDateString("ru-RU");
 }
 
+function learningCheckScopeMarkup(level) {
+  const modules = learningModulesFor(level.id);
+  const covered = modules.filter((module) => learningCheckPool(module).length);
+  const excluded = modules.filter((module) => !learningCheckPool(module).length);
+  const coverage = covered.map((module) => `«${module.title}»${covered.length === 1 ? ` (уроки ${module.lessons.join(", ")})` : ""}`).join(", ");
+  return html`<p class="muted">${LEARNING_CHECK_SIZE} заданий; 5–10 минут. Для прохождения нужно не меньше ${Math.ceil(LEARNING_CHECK_SIZE * LEARNING_CHECK_PASS_SHARE)} из ${LEARNING_CHECK_SIZE} верных ответов (порог ${Math.round(LEARNING_CHECK_PASS_SHARE * 100)}%). Банк заданий: ${coverage}. По одному вопросу из каждого перечисленного модуля, остальные — случайные.${excluded.length ? ` Модули ${excluded.map((module) => `«${module.title}»`).join(", ")} не входят в проверку: в них пока нет заданий учебника.` : ""}</p><p class="muted">Это проверка грамматики, а не подтверждение уровня CEFR. Речь и письмо — отдельная самопроверка в модулях. Ответы не попадают в уроки.</p>`;
+}
+
 function learningCheckCardMarkup(level) {
   if (!learningModulesFor(level.id).some((module) => module.lessons.length)) return "";
   const record = state.learningChecks[level.id];
   const passedDate = record?.passedAt ? storedDateText(record.passedAt) : "";
-  const passed = passedDate ? ` Уровень подтверждён ${passedDate}.` : "";
+  const passed = passedDate ? ` Грамматическая проверка пройдена ${passedDate}.` : "";
   const result = record ? html`<p><strong>Лучший результат: ${storedPercentText(record.best)}, последний: ${storedPercentText(record.last)}.</strong>${passed}</p>` : "";
   const session = state.learningCheckSessions[level.id];
   const answered = session ? Object.values(session.answers).filter((answer) => normalizeTextbookAnswer(answer) !== "").length : 0;
   const actions = session
     ? html`<div class="textbook-actions"><button class="small-button primary" type="button" data-check-resume>Продолжить</button><button class="small-button" type="button" data-check-restart>Начать заново</button></div>`
     : html`<button class="small-button primary" type="button" data-check-start>${record ? "Пройти ещё раз" : "Начать проверку"}</button>`;
-  return html`<section class="learning-check-card"><div><h3>Итоговая проверка ${level.label}</h3><p class="muted">${LEARNING_CHECK_SIZE} случайных заданий из уроков уровня, не меньше одного из каждого модуля; 5–10 минут. Уровень подтверждён при ${Math.round(LEARNING_CHECK_PASS_SHARE * 100)}% верных. Ответы не попадают в уроки.</p>${result}${session ? html`<p role="status">Есть незавершённая проверка: заполнено ${answered} из ${session.items.length}.</p>` : ""}</div>${actions}</section>`;
+  return html`<section class="learning-check-card"><div><h3>Быстрая грамматическая проверка ${level.label}</h3>${learningCheckScopeMarkup(level)}${result}${session ? html`<p role="status">Есть незавершённая проверка: заполнено ${answered} из ${session.items.length}.</p>` : ""}</div>${actions}</section>`;
 }
 
 // Итоговая проверка всегда по-русски, поэтому разбор ошибки берётся на русском, а не на языке Учебника.
@@ -17552,7 +17560,7 @@ function learningCheckMarkup(level) {
     const stateClass = check.submitted ? (results[index] ? " is-correct" : " is-wrong") : "";
     return html`<li class="textbook-question${stateClass}" data-check-question="${index}"><small class="learning-check-context" id="learning-check-context-${index}">Урок ${lesson.id} · ${textbookText(exercise.instruction)}</small><span class="textbook-prompt"><span lang="es">${markRussianHints(prompt)}</span></span>${control}${feedback}</li>`;
   }).join("");
-  let summary = `<p class="muted">Ответьте на все ${check.items.length} заданий и нажмите «Проверить». Нужно ${Math.round(LEARNING_CHECK_PASS_SHARE * 100)}% верных.</p>`;
+  let summary = `<p class="muted">Ответьте на все ${check.items.length} заданий и нажмите «Проверить».</p>`;
   let actions = `<button class="small-button primary" type="button" data-check-submit>Проверить</button><button class="small-button" type="button" data-check-exit>Сохранить и выйти</button>`;
   if (check.submitted) {
     const correct = results.filter(Boolean).length;
@@ -17560,11 +17568,11 @@ function learningCheckMarkup(level) {
     const passed = percent >= LEARNING_CHECK_PASS_SHARE * 100;
     const lessonIds = [...new Set(check.items.filter((_entry, index) => !results[index]).map((entry) => entry.lessonId))];
     const lessons = lessonIds.map((id) => `<button class="small-button" type="button" data-textbook-open="${id}">Урок ${id}</button>`).join("");
-    summary = `<p class="learning-check-score ${passed ? "is-passed" : ""}"><strong>${correct} из ${results.length} · ${percent}%</strong> — ${passed ? `уровень ${level.label} подтверждён.` : `нужно ${Math.round(LEARNING_CHECK_PASS_SHARE * 100)}%, повторите уроки с ошибками.`}</p>${lessons ? `<div class="learning-item-links" aria-label="Уроки с ошибками">${lessons}</div>` : ""}`;
+    summary = `<p class="learning-check-score ${passed ? "is-passed" : ""}"><strong>${correct} из ${results.length} · ${percent}%</strong> — ${passed ? `грамматическая проверка пройдена.` : `нужно не меньше ${Math.ceil(LEARNING_CHECK_SIZE * LEARNING_CHECK_PASS_SHARE)} из ${LEARNING_CHECK_SIZE} (порог ${Math.round(LEARNING_CHECK_PASS_SHARE * 100)}%), повторите уроки с ошибками.`}</p>${lessons ? `<div class="learning-item-links" aria-label="Уроки с ошибками">${lessons}</div>` : ""}`;
     const nextLevel = LEARNING_LEVELS[LEARNING_LEVELS.findIndex((item) => item.id === level.id) + 1];
     actions = `${passed && nextLevel ? `<button class="small-button primary" type="button" data-go-learning-level="${nextLevel.id}">Перейти к ${nextLevel.label}</button>` : ""}<button class="small-button ${passed && nextLevel ? "" : "primary"}" type="button" data-check-restart>Пройти заново</button><button class="small-button" type="button" data-check-exit>К плану</button>`;
   }
-  return `<section class="learning-check" aria-labelledby="learning-check-title"><h3 id="learning-check-title" tabindex="-1">Итоговая проверка ${level.label}</h3><div class="learning-check-summary" aria-live="polite">${summary}${check.message ? `<p class="textbook-feedback" role="status"><strong>${check.message}</strong></p>` : ""}</div><ol class="textbook-question-list">${questions}</ol><div class="textbook-actions">${actions}</div></section>`;
+  return `<section class="learning-check" aria-labelledby="learning-check-title"><h3 id="learning-check-title" tabindex="-1">Быстрая грамматическая проверка ${level.label}</h3>${learningCheckScopeMarkup(level)}<div class="learning-check-summary" aria-live="polite">${summary}${check.message ? `<p class="textbook-feedback" role="status"><strong>${check.message}</strong></p>` : ""}</div><ol class="textbook-question-list">${questions}</ol><div class="textbook-actions">${actions}</div></section>`;
 }
 
 function learningPlanNoticeMarkup() {
@@ -17606,14 +17614,14 @@ function renderLearningPlanContent() {
   content.appendChild(header);
 }
 
-// Лента уровней: процент освоения или ✓ для уровня, подтверждённого итоговой проверкой.
+// Лента уровней: процент освоения или ✓ за пройденную грамматическую проверку.
 function learningLevelTabsMarkup(level) {
   return LEARNING_LEVELS.map((item) => {
     const selected = item.id === level.id;
     const { done, total } = learningLevelCounts(item);
     const percent = total ? Math.round(done / total * 100) : 0;
     const confirmed = Boolean(state.learningChecks[item.id]?.passedAt);
-    return `<button class="small-button ${selected ? "is-active" : ""}" id="learning-level-${item.id}" role="tab" tabindex="${selected ? "0" : "-1"}" type="button" data-learning-level="${item.id}" aria-selected="${selected}" aria-controls="learning-plan-panel" aria-label="${confirmed ? `${item.label}: подтверждён итоговой проверкой` : total ? `${item.label}: освоено ${percent}%` : item.label}">${item.label}${confirmed ? "<small>✓</small>" : total ? `<small>${percent}%</small>` : ""}</button>`;
+    return `<button class="small-button ${selected ? "is-active" : ""}" id="learning-level-${item.id}" role="tab" tabindex="${selected ? "0" : "-1"}" type="button" data-learning-level="${item.id}" aria-selected="${selected}" aria-controls="learning-plan-panel" aria-label="${confirmed ? `${item.label}: грамматическая проверка пройдена` : total ? `${item.label}: освоено ${percent}%` : item.label}">${item.label}${confirmed ? "<small>✓</small>" : total ? `<small>${percent}%</small>` : ""}</button>`;
   }).join("");
 }
 
@@ -17638,7 +17646,7 @@ function learningLevelBodyMarkup(level) {
   const passedDate = storedDateText(record?.passedAt);
   let nextStepMarkup;
   if (record?.passedAt) {
-    nextStepMarkup = html`<div class="plan-next-step"><div><p><strong>Уровень ${level.label} подтверждён итоговой проверкой</strong></p><small>${passedDate ? `${passedDate}, ` : ""}лучший результат ${storedPercentText(record.best)}.${lesson ? " Оставшиеся уроки можно пройти для закрепления." : ""}</small></div><div class="plan-next-actions">${rawHtml(goNext)}${lesson ? html`<button class="small-button" type="button" data-textbook-open="${lesson.id}">Продолжить уроки</button>` : ""}</div></div>`;
+    nextStepMarkup = html`<div class="plan-next-step"><div><p><strong>Грамматическая проверка ${level.label} пройдена</strong></p><small>${passedDate ? `${passedDate}, ` : ""}лучший результат ${storedPercentText(record.best)}.${lesson ? " Оставшиеся уроки можно пройти для закрепления." : ""}</small></div><div class="plan-next-actions">${rawHtml(goNext)}${lesson ? html`<button class="small-button" type="button" data-textbook-open="${lesson.id}">Продолжить уроки</button>` : ""}</div></div>`;
   } else if (lesson) {
     nextStepMarkup = `<div class="plan-next-step"><div>${nowTitle}${lessonLine}${pendingLine}</div><button class="small-button primary" type="button" data-textbook-open="${lesson.id}">Продолжить</button></div>`;
   } else if (pending) {
@@ -17650,7 +17658,7 @@ function learningLevelBodyMarkup(level) {
   const lessonsDone = levelLessons.filter((id) => textbookProgressFor(lessonById(id)).completed).length;
   const skipMarkup = record?.passedAt ? ""
     : levelLessons.length
-      ? (lessonsDone < levelLessons.length * 0.3 ? `<p class="learning-plan-skip">Уже знаете ${level.label}? <button class="link-button" type="button" data-check-start>Пройдите итоговую проверку</button>: при ${Math.round(LEARNING_CHECK_PASS_SHARE * 100)}% верных уровень будет подтверждён.</p>` : "")
+      ? (lessonsDone < levelLessons.length * 0.3 ? `<p class="learning-plan-skip">Уже знаете ${level.label}? <button class="link-button" type="button" data-check-start>Пройдите быструю грамматическую проверку</button>: не меньше ${Math.ceil(LEARNING_CHECK_SIZE * LEARNING_CHECK_PASS_SHARE)} из ${LEARNING_CHECK_SIZE} верных (порог ${Math.round(LEARNING_CHECK_PASS_SHARE * 100)}%). Речь и письмо — отдельная самопроверка в модулях.</p>` : "")
       : (nextLevel && done < total ? `<p class="learning-plan-skip">Уже читаете по-испански и можете представиться? <button class="link-button" type="button" data-go-learning-level="${nextLevel.id}">Начните с ${nextLevel.label}</button>.</p>` : "");
   return `<section class="learning-plan-summary" aria-live="polite"><div class="learning-plan-summary-head"><p><strong>${level.label} · ${level.title}</strong><span class="muted">${level.description}</span></p><p class="learning-plan-percent"><strong>${percent}%</strong><span class="muted">${done} из ${total}</span>${left ? `<span class="muted">уроки: ${formatStudyMinutes(left)}</span>` : ""}</p></div><progress max="100" value="${percent}" aria-label="Освоено на уровне ${level.label}"></progress>${nextStepMarkup}${skipMarkup}</section>
     ${learningReviewMarkup(level)}

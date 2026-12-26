@@ -2302,6 +2302,10 @@ td.irregular {
   background: color-mix(in srgb, var(--accent-soft) 62%, var(--surface-2));
 }
 
+.unified-search-section { grid-column: 1 / -1; min-width: 0; }
+.unified-search-links { display: grid; gap: 6px; }
+.unified-search-links .small-button { width: 100%; text-align: left; white-space: normal; overflow-wrap: anywhere; }
+
 .return-results-button {
   width: fit-content;
   max-width: 100%;
@@ -4461,7 +4465,7 @@ select {
       </aside>
       <section id="content" class="content"></section>
       <footer class="app-footer">
-        <span>Версия MVP 2.09 · обновлено: 26.12.2026 11:18 CET</span>
+        <span>Версия MVP 2.10 · обновлено: 26.12.2026 12:44 CET</span>
         <a href="mailto:m.g.manoli@gmail.com">Написать автору</a>
         <span class="footer-backup">
           <button class="small-button" id="exportProgressButton" type="button" title="Скачать JSON-файл с избранным, статистикой, прогрессом учебника и плана">Сохранить прогресс</button>
@@ -13213,7 +13217,10 @@ function clearContent() {
   clearQuizHotkeys();
   const content = $(SELECTORS.content);
   content.innerHTML = "";
-  queueMicrotask(() => prepareResponsiveTables(content));
+  queueMicrotask(() => {
+    prepareResponsiveTables(content);
+    renderSearchReturn(content);
+  });
   return content;
 }
 
@@ -13480,6 +13487,10 @@ function updateRouteHash(route, { replace = false } = {}) {
 }
 
 function applyRouteHash() {
+  if (window.location.hash === "#verbs" && window.history.state?.searchResults) {
+    restoreSearchResults(window.history.state.searchResults);
+    return true;
+  }
   let route = window.location.hash.slice(1);
   try {
     route = decodeURIComponent(route);
@@ -14765,6 +14776,10 @@ function clearVerbSearchContext() {
 }
 
 function setView(view, { updateRoute = true } = {}) {
+  // Повторный выбор текущей вкладки сбрасывает выдачу; при уходе оставляем её в истории.
+  if (updateRoute && window.location.hash === `#${view}` && window.history.state?.searchResults) {
+    window.history.replaceState(null, "", window.location.href);
+  }
   const previousView = state.view;
   const wasVerbCard = previousView === "verbs" && Boolean(state.selectedVerb);
   if (previousView !== view) {
@@ -14952,9 +14967,91 @@ function diagnoseVerbMistake(answer, expected, contextTexts, lessonId) {
 // ═══════ 10. Вкладка «Глаголы»: карточка глагола, поиск, список ═══════
 // Обработчики вкладки «Глаголы». Карточка глагола и список перерисовываются целиком, поэтому
 // клики слушает одна делегированная регистрация. Глагол читается из data-атрибута кнопки.
+// Каталог ищем по обеим языковым версиям заголовков, не по ответам упражнений.
+function unifiedSearch(rawQuery) {
+  const query = normalize(rawQuery);
+  if (!query) return { verbs: [], tables: [], lessons: [] };
+  const words = query.split(" ").filter(Boolean);
+  const contains = (...fields) => {
+    const text = normalize(fields.flatMap((field) => typeof field === "string" ? field : [field?.ru, field?.es]).join(" "));
+    return words.every((word) => text.includes(word));
+  };
+  const tables = INDEXED_TABLES.filter((item) => tableMatchesQuery(item, query))
+    .sort((a, b) => tableSearchRank(a, query) - tableSearchRank(b, query) || a.index - b.index);
+  const lessons = TEXTBOOK_LESSONS.filter((lesson) => {
+    if (/^\d+$/.test(query)) return String(lesson.id) === query;
+    const group = TEXTBOOK_COURSE_GROUPS.find((item) => item.ids.includes(lesson.id));
+    return contains(lesson.title, lesson.subtitle, group?.title);
+  }).sort((a, b) => Number(contains(b.title)) - Number(contains(a.title)) || a.id - b.id);
+  return { verbs: searchVerbs(query), tables, lessons };
+}
+
+function renderUnifiedResults(results) {
+  const matches = unifiedSearch(state.query);
+  const status = document.getElementById("verbSearchStatus");
+  const count = matches.verbs.length + matches.tables.length + matches.lessons.length;
+  status.textContent = count
+    ? `Глаголы: ${matches.verbs.length} · Шпаргалки: ${matches.tables.length} · Уроки: ${matches.lessons.length}. Enter откроет первое совпадение.`
+    : `По запросу «${state.query.trim()}» ничего не найдено.`;
+  if (matches.verbs.length) {
+    const section = infoSection({ className: "info-card unified-search-section", html: html`<h2>Глаголы · ${matches.verbs.length}</h2><div class="verb-list"></div>` });
+    const list = section.querySelector(".verb-list");
+    matches.verbs.forEach((verb, index) => list.appendChild(renderVerbListItem(verb, { isBestMatch: index === 0 })));
+    results.appendChild(section);
+  }
+  if (matches.tables.length) results.appendChild(infoSection({ className: "info-card unified-search-section", html: html`
+    <h2>Шпаргалки · ${matches.tables.length}</h2><div class="unified-search-links">${matches.tables.map((item) => html`<button class="small-button" type="button" data-search-table="${item.index}">${item.title}</button>`)}</div>` }));
+  if (matches.lessons.length) results.appendChild(infoSection({ className: "info-card unified-search-section", html: html`
+    <h2>Уроки · ${matches.lessons.length}</h2><div class="unified-search-links">${matches.lessons.map((lesson) => html`<button class="small-button" type="button" data-search-lesson="${lesson.id}">${lesson.id}. ${textbookText(lesson.title)}</button>`)}</div>` }));
+  if (!count) results.appendChild(renderEmptyVerbSearch(state.query));
+}
+
+// Контекст принадлежит записи истории, а не вкладке: обычные переходы его не наследуют.
+function openSearchResult(selector, openResult) {
+  const snapshot = { query: state.query, scrollY: window.scrollY, selector };
+  window.history.replaceState({ searchResults: snapshot }, "", "#verbs");
+  openResult();
+  window.history.replaceState({ searchReturn: window.location.hash }, "", window.location.hash);
+}
+
+function restoreSearchResults(snapshot) {
+  resetVerbLanding();
+  state.query = snapshot.query;
+  syncActiveTab("verbs");
+  rerenderAndFocus(renderVerbs, snapshot.selector, { keepScroll: true });
+  requestAnimationFrame(() => window.scrollTo({ top: snapshot.scrollY, behavior: "instant" }));
+}
+
+function renderSearchReturn(content) {
+  if (window.history.state?.searchReturn !== window.location.hash) return;
+  const button = document.createElement("button");
+  button.type = "button";
+  button.className = "small-button return-results-button";
+  button.dataset.searchReturn = "";
+  button.textContent = "← К результатам поиска";
+  content.prepend(button);
+}
+onDelegated("click", "#content [data-search-return]", () => window.history.back());
+onDelegated("click", "#verbSearchResults [data-search-table]", (_event, target) => {
+  openSearchResult(attrSelector("data-search-table", target.dataset.searchTable), () => {
+    state.view = "tables";
+    state.tableReturnVerb = null;
+    syncActiveTab("tables");
+    openTableByIndex(Number(target.dataset.searchTable));
+  });
+});
+onDelegated("click", "#verbSearchResults [data-search-lesson]", (_event, target) => {
+  openSearchResult(attrSelector("data-search-lesson", target.dataset.searchLesson), () => {
+    openTextbookLesson(Number(target.dataset.searchLesson));
+    requestAnimationFrame(() => document.querySelector(".textbook-lesson-heading h2")?.focus({ preventScroll: true }));
+  });
+});
+
 let verbSearchView = null; // контейнеры текущего поиска; заполняет renderVerbs, нужны обработчику ввода
 onDelegated("input", "#searchInput", (_event, target) => {
   const { content, results, selectedPanel } = verbSearchView;
+  content.querySelector("[data-search-return]")?.remove();
+  window.history.replaceState(null, "", window.location.href);
   state.query = target.value;
   state.previousVerbQuery = null;
   state.verbCardMode = "basic";
@@ -14979,7 +15076,9 @@ onDelegated("click", "#content [data-verb-favorite]", (_event, target) => {
   toggleCard(target.dataset.verbFavorite);
 });
 onDelegated("click", "#content [data-verb-pick]", (_event, target) => {
-  selectVerb(target.dataset.verbPick, { keepReturnQuery: state.view === "verbs" });
+  if (state.view === "verbs" && normalize(state.query) && !state.selectedVerb) {
+    openSearchResult(attrSelector("data-verb-pick", target.dataset.verbPick), () => selectVerb(target.dataset.verbPick, { keepReturnQuery: false }));
+  } else selectVerb(target.dataset.verbPick, { keepReturnQuery: state.view === "verbs" });
 });
 onDelegated("click", "#content [data-verb-suggestion]", (_event, target) => {
   selectVerb(target.dataset.verbSuggestion, { keepReturnQuery: false });
@@ -15380,11 +15479,11 @@ function renderVerbs() {
   const content = clearContent();
   const searchPanel = document.createElement("section");
   searchPanel.className = "search-panel";
-  searchPanel.setAttribute("aria-label", "Поиск глаголов");
+  searchPanel.setAttribute("aria-label", "Единый поиск");
   searchPanel.innerHTML = html`
-    <label for="searchInput">Поиск по глаголу, форме или переводу</label>
+    <label for="searchInput">Единый поиск: глаголы и формы, переводы, шпаргалки и уроки</label>
     <div class="search-row">
-      <input id="searchInput" type="search" placeholder="Например: tener, tengo, hecho, делать, идти" value="${state.query}" autocomplete="off" autocapitalize="none" spellcheck="false" enterkeyhint="search" aria-controls="verbSearchResults" aria-describedby="verbSearchStatus">
+      <input id="searchInput" type="search" placeholder="Например: tengo, делать, por para, 125" value="${state.query}" autocomplete="off" autocapitalize="none" spellcheck="false" enterkeyhint="search" aria-controls="verbSearchResults" aria-describedby="verbSearchStatus">
     </div>
     <p class="search-status" id="verbSearchStatus" role="status" aria-live="polite"></p>
   `;
@@ -15404,6 +15503,11 @@ function renderVerbResults(content, results, selectedPanel) {
   selectedPanel.innerHTML = "";
   selectedPanel.remove();
   results.remove();
+  if (normalize(state.query) && !state.selectedVerb) {
+    renderUnifiedResults(results);
+    content.appendChild(results);
+    return;
+  }
   const verbs = filteredVerbs();
   const query = normalize(state.query);
   const status = document.getElementById("verbSearchStatus");
@@ -20766,10 +20870,8 @@ document.addEventListener("keydown", (e) => {
 
   if (e.key === "Enter" && isInput && state.view === "verbs" && normalize(state.query)) {
     e.preventDefault();
-    const verbs = filteredVerbs();
-    if (verbs.length > 0) {
-      selectVerb(verbs[0]);
-    }
+    const first = document.querySelector("#verbSearchResults [data-verb-pick], #verbSearchResults [data-search-table], #verbSearchResults [data-search-lesson]");
+    first?.click();
     return;
   }
 
@@ -20786,6 +20888,11 @@ document.addEventListener("keydown", (e) => {
     if (e.target.id === "tableSearchInput" && e.target.value) return;
     // На экране квиза Escape обрабатывает квиз (пауза или «Закрыть»), здесь ничего не делаем.
     if (isCardQuizScreenActive()) return;
+    if (window.history.state?.searchReturn === window.location.hash) {
+      window.history.back();
+      e.preventDefault();
+      return;
+    }
     if (state.view !== "verbs") {
       setView("verbs");
       e.preventDefault();

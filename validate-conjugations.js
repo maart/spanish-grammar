@@ -40,7 +40,7 @@ const sandbox = {
 // Execute the JS in the sandbox
 const fn = new Function(
   ...Object.keys(sandbox),
-  jsCode + "\nreturn { IRREGULARS, RAW_VERBS, BASE_VERBS, TENSES, TENSE_EXAMPLES, PEOPLE, HABER_FORMS, TRANSLATIONS, DISPLAY_INFINITIVES, COMMON_VERB_SUGGESTIONS, VERB_TENSE_GROUPS, verbType, stem, regularPresent, regularIndefinido, regularImperfecto, regularFuture, regularCondicional, regularSubjuntivoPresente, regularImperativoAfirmativo, participle, gerund, generatedPresent, generatedSubjuntivoPresente, irregularIndefinido, irregularFutureStem, thirdPersonStemChangeIndefinido, orthographicIndefinido, generatedParticiple, hasStemChange, stemChange, formsFor, verbInfo, regularPresentPattern, regularIndefinidoPattern, regularFuturePattern, regularCondicionalPattern, regularSubjuntivoPresentePattern, regularImperativoAfirmativoPattern, regularParticiplePattern, irregularIndefinidoStem, regularSubjuntivoImperfecto, regularSubjuntivoFuturo, compound, compoundPattern, isReflexive, baseVerb, tenseById, state, filteredVerbs, searchMatchFor, normalize, generateInfinitiveQuestions, generateConjugationQuestions, evaluateAnswer, cardAccuracy, isCardMastered, cardNeedsReview, cardsForFilter, studyCardCounts, validateData, normalizeTextbookAnswer, diagnoseVerbMistake, verbKeyForWord, acceptedConjugationForms, verbSynonyms, reflexivePair, verbLessonIds, scheduleFormReview, dueFormReviews, dayKey, addDays, staticChecksData: { TRANSLATIONS, TENSES, TENSE_EXAMPLES, TENSE_LESSONS, USEFUL_TABLES, TABLE_GROUPS, MOODS, LEARNING_MODULES, TEXTBOOK_LESSONS, BASE_VERBS, LEARNING_AFTER_B2 } };"
+  jsCode + "\nreturn { IRREGULARS, RAW_VERBS, BASE_VERBS, TENSES, TENSE_EXAMPLES, PEOPLE, HABER_FORMS, TRANSLATIONS, DISPLAY_INFINITIVES, COMMON_VERB_SUGGESTIONS, VERB_TENSE_GROUPS, verbType, stem, regularPresent, regularIndefinido, regularImperfecto, regularFuture, regularCondicional, regularSubjuntivoPresente, regularImperativoAfirmativo, participle, gerund, generatedPresent, generatedSubjuntivoPresente, irregularIndefinido, irregularFutureStem, thirdPersonStemChangeIndefinido, orthographicIndefinido, generatedParticiple, hasStemChange, stemChange, formsFor, verbInfo, regularPresentPattern, regularIndefinidoPattern, regularFuturePattern, regularCondicionalPattern, regularSubjuntivoPresentePattern, regularImperativoAfirmativoPattern, regularParticiplePattern, irregularIndefinidoStem, regularSubjuntivoImperfecto, regularSubjuntivoFuturo, compound, compoundPattern, isReflexive, baseVerb, tenseById, state, filteredVerbs, unifiedSearch, searchMatchFor, normalize, generateInfinitiveQuestions, generateConjugationQuestions, evaluateAnswer, cardAccuracy, isCardMastered, cardNeedsReview, cardsForFilter, studyCardCounts, validateData, normalizeTextbookAnswer, diagnoseVerbMistake, verbKeyForWord, acceptedConjugationForms, verbSynonyms, reflexivePair, verbLessonIds, scheduleFormReview, dueFormReviews, dayKey, addDays, staticChecksData: { TRANSLATIONS, TENSES, TENSE_EXAMPLES, TENSE_LESSONS, USEFUL_TABLES, TABLE_GROUPS, MOODS, LEARNING_MODULES, TEXTBOOK_LESSONS, BASE_VERBS, LEARNING_AFTER_B2 } };"
 );
 const api = fn(...Object.values(sandbox));
 
@@ -1278,6 +1278,23 @@ for (const testCase of SEARCH_CASES) {
       severity: "high",
     });
   }
+}
+
+const unifiedCases = [
+  ["ru", (r) => !r.lessons.some((lesson) => lesson.id === 1)],
+  ["fui", (r) => r.verbs.includes("ser") && r.verbs.includes("ir")],
+  ["por para", (r) => r.tables.some((t) => /por.*para/i.test(t.title)) && r.lessons.some((l) => l.id === 114)],
+  ["125", (r) => r.lessons.length === 1 && r.lessons[0].id === 125],
+  ["предлоги", (r) => r.tables.length > 0 && r.lessons.length > 0],
+  ["preterito", (r) => r.lessons.length > 0],
+  ["", (r) => !r.verbs.length && !r.tables.length && !r.lessons.length],
+  ["zzzzzzzz", (r) => !r.verbs.length && !r.tables.length && !r.lessons.length],
+];
+for (const [query, accepts] of unifiedCases) {
+  if (!accepts(api.unifiedSearch(query))) issues.push({ verb: query || "(empty)", tense: "unified search", person: "results", expected: "exact materials", actual: "missing/unexpected results", severity: "high" });
+}
+if (JSON.stringify(api.unifiedSearch("pretérito").lessons.map((l) => l.id)) !== JSON.stringify(api.unifiedSearch("preterito").lessons.map((l) => l.id))) {
+  issues.push({ verb: "pretérito", tense: "unified search", person: "accents", expected: "same results without accents", actual: "different", severity: "high" });
 }
 
 const describeDiagnosis = (mistake) => mistake ? `${mistake.kind}: ${mistake.user} = ${mistake.userLabel} | ${mistake.expectedLabel}` : "null";
